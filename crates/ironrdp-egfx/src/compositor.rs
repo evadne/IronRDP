@@ -253,6 +253,16 @@ impl Compositor {
             })
     }
 
+    /// Reserve room for the whole ordinary output before allowing a native owner. Commands
+    /// that can allocate more retained state hand back first. EndFrame releases the native
+    /// damage records before charging the output.
+    pub(crate) fn can_queue_native_handback(&self) -> bool {
+        let bytes = usize::from(crate::decode::NATIVE_AVC420_WIDTH)
+            * usize::from(crate::decode::NATIVE_AVC420_HEIGHT)
+            * BYTES_PER_PIXEL;
+        self.allocated_bytes <= MAX_COMPOSITOR_BYTES - bytes
+    }
+
     pub(crate) fn record_native_damage(&mut self, surface: u16, part: &crate::decode::NativePaint) {
         // NativePaint was derived from an in-bounds RDP rectangle.
         self.record_dirty(
@@ -1260,6 +1270,16 @@ mod tests {
     /// A translucent bitmap on a window-mapped surface drains one window update
     /// with alpha forced to 0xFF.
     // oracle: spec MS-RDPEGFX §3.3.5.1 (a non-Alpha codec's alpha is ignored for a window-mapped surface)
+    #[test]
+    fn native_admission_keeps_room_for_one_ordinary_output() {
+        let mut compositor = Compositor::default();
+        let bytes = pixel_data_len(crate::decode::NATIVE_AVC420_WIDTH, crate::decode::NATIVE_AVC420_HEIGHT).unwrap();
+        assert!(compositor.charge(MAX_COMPOSITOR_BYTES - bytes));
+        assert!(compositor.can_queue_native_handback());
+        assert!(compositor.charge(1));
+        assert!(!compositor.can_queue_native_handback());
+    }
+
     #[test]
     fn window_updates_are_opaque() {
         let mut c = Compositor::default();

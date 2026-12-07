@@ -1326,7 +1326,7 @@ impl GraphicsPipelineClient {
                 .surfaces
                 .get(&surface_id)
                 .is_some_and(|surface| surface.pixel_format == PixelFormat::XRgb)
-            && (self.native_owner == Some(surface_id) || full_refresh)
+            && (self.native_owner == Some(surface_id) || (full_refresh && self.compositor.can_queue_native_handback()))
             && stream.rectangles.len() <= 256
             && stream
                 .rectangles
