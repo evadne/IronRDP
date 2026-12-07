@@ -439,6 +439,14 @@ enum ClientState {
 // Graphics Pipeline Client
 // ============================================================================
 
+/// A snapshot and the wire frame that completed it, if its delimiters agreed.
+pub struct CompletedNativePicture {
+    /// The matching `StartFrame` and `EndFrame` identifier.
+    pub frame_id: Option<u32>,
+    /// The decoder's retained, complete native buffer.
+    pub buffer: Box<dyn core::any::Any + Send>,
+}
+
 /// Client for the Graphics Pipeline Virtual Channel (EGFX)
 ///
 /// This client handles capability negotiation, surface tracking,
@@ -473,10 +481,12 @@ pub struct GraphicsPipelineClient {
     surfaces: BTreeMap<u16, Surface>,
     compositor: Compositor,
     current_frame_id: Option<u32>,
+    /// A nested StartFrame does not identify which open frame supplied the retained pixels.
+    native_frame_start: Option<u32>,
     total_frames_decoded: u32,
     native_owner: Option<u16>,
     native_dirty: bool,
-    ready_native: Option<Box<dyn core::any::Any + Send>>,
+    ready_native: Option<CompletedNativePicture>,
     pending_output_reset: Option<(u16, u16)>,
 
     persistent_cache: Option<Box<dyn PersistentCacheStore>>,
@@ -513,6 +523,7 @@ impl GraphicsPipelineClient {
             surfaces: BTreeMap::new(),
             compositor: Compositor::default(),
             current_frame_id: None,
+            native_frame_start: None,
             total_frames_decoded: 0,
             native_owner: None,
             native_dirty: false,
@@ -608,6 +619,7 @@ impl GraphicsPipelineClient {
             decoder.reset();
         }
         self.current_frame_id = None;
+        self.native_frame_start = None;
         // Windows restarts its sent-frame count and rejects ACK counts greater than that value.
         self.total_frames_decoded = 0;
         // ZGFX history still decodes packets already in flight before confirmation.
@@ -675,6 +687,11 @@ impl GraphicsPipelineClient {
 
     /// Takes ownership of the complete native picture once, after EndFrame.
     pub fn take_native_picture(&mut self) -> Option<Box<dyn core::any::Any + Send>> {
+        self.take_completed_native_picture().map(|picture| picture.buffer)
+    }
+
+    /// Takes ownership of the complete native picture with its original EndFrame identity.
+    pub fn take_completed_native_picture(&mut self) -> Option<CompletedNativePicture> {
         self.ready_native.take()
     }
 
@@ -799,6 +816,7 @@ impl GraphicsPipelineClient {
                 Ok(vec![])
             }
             GfxPdu::StartFrame(start) => {
+                self.native_frame_start = self.current_frame_id.is_none().then_some(start.frame_id);
                 self.current_frame_id = Some(start.frame_id);
                 self.progressive_decoder.begin_frame();
                 trace!(frame_id = start.frame_id, "StartFrame");
@@ -1002,6 +1020,7 @@ impl GraphicsPipelineClient {
         // per spec, capabilities are negotiated via CapabilitiesConfirm before
         // ResetGraphics, and a ResetGraphics does not re-negotiate capabilities.
         self.current_frame_id = None;
+        self.native_frame_start = None;
 
         // Reset decoder state for new stream
         if let Some(ref mut decoder) = self.h264_decoder {
@@ -2076,6 +2095,7 @@ impl GraphicsPipelineClient {
     fn handle_end_frame(&mut self, frame_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.total_frames_decoded = self.total_frames_decoded.wrapping_add(1);
         self.current_frame_id = None;
+        let matched_frame_id = (self.native_frame_start.take() == Some(frame_id)).then_some(frame_id);
 
         self.progressive_decoder.end_frame();
 
@@ -2091,7 +2111,7 @@ impl GraphicsPipelineClient {
                     .native_snapshot()
                     .map_err(|error| pdu_other_err!("native snapshot", source: error))?
                 {
-                    Some(snapshot) => self.ready_native = Some(snapshot),
+                    Some(buffer) => self.ready_native = Some(CompletedNativePicture { frame_id: matched_frame_id, buffer }),
                     None => {
                         // Frame is complete, so the entire native surface can become the next
                         // ordinary desktop. No consumer sees an old buffer re-used or reordered.
@@ -3099,6 +3119,78 @@ mod tests {
         client
             .handle_pdu(GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id }))
             .unwrap();
+    }
+
+    #[derive(Default)]
+    struct SnapshotDecoder(u32);
+
+    impl H264Decoder for SnapshotDecoder {
+        fn native_snapshot(&mut self) -> crate::decode::DecoderResult<Option<Box<dyn core::any::Any + Send>>> {
+            self.0 += 1;
+            Ok(Some(Box::new(self.0)))
+        }
+
+        fn decode(&mut self, _data: &[u8]) -> crate::decode::DecoderResult<crate::decode::DecodedFrame> {
+            unreachable!("the test provides native damage directly")
+        }
+    }
+
+    #[test]
+    fn coalesced_empty_end_frame_does_not_relabel_an_earlier_native_picture() {
+        let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), Some(Box::new(SnapshotDecoder::default())));
+        client.native_owner = Some(1);
+        client.native_dirty = true;
+        start_frame(&mut client, u32::MAX);
+        assert!(client.take_completed_native_picture().is_none());
+
+        let commands = [
+            GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id: u32::MAX }),
+            GfxPdu::StartFrame(crate::pdu::StartFramePdu {
+                timestamp: crate::pdu::Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 },
+                frame_id: 0,
+            }),
+            GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id: 0 }),
+        ];
+        let bytes: Vec<_> = commands.iter().flat_map(|pdu| ironrdp_core::encode_vec(pdu).unwrap()).collect();
+        let responses = client.process(0, &zgfx::wrap_uncompressed(&bytes)).unwrap();
+        assert_eq!(responses.len(), 2);
+        for (response, frame_id) in responses.iter().zip([u32::MAX, 0]) {
+            let bytes = ironrdp_core::encode_vec(response.as_ref()).unwrap();
+            let GfxPdu::FrameAcknowledge(ack) = ironrdp_core::decode::<GfxPdu>(&bytes).unwrap() else {
+                panic!("expected frame acknowledgement")
+            };
+            assert_eq!(ack.frame_id, frame_id);
+        }
+        let picture = client.take_completed_native_picture().unwrap();
+        assert_eq!(picture.frame_id, Some(u32::MAX));
+        assert_eq!(picture.buffer.downcast_ref::<u32>(), Some(&1));
+        assert!(client.take_completed_native_picture().is_none());
+    }
+
+    #[test]
+    fn unmatched_delimiters_leave_native_identity_absent_and_preserve_the_picture() {
+        let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), Some(Box::new(SnapshotDecoder::default())));
+        client.native_owner = Some(1);
+        for (start, end, expected, generation) in [
+            (None, 9, None, 1),
+            (Some(9), 10, None, 2),
+            (Some(0), 0, Some(0), 3),
+        ] {
+            if let Some(start) = start {
+                start_frame(&mut client, start);
+            }
+            client.native_dirty = true;
+            end_frame(&mut client, end);
+            let picture = client.take_completed_native_picture().unwrap();
+            assert_eq!(picture.frame_id, expected);
+            assert_eq!(picture.buffer.downcast_ref::<u32>(), Some(&generation));
+        }
+
+        start_frame(&mut client, 11);
+        client.native_dirty = true;
+        start_frame(&mut client, 12);
+        end_frame(&mut client, 12);
+        assert_eq!(client.take_completed_native_picture().unwrap().frame_id, None);
     }
 
     fn rect(x: u16, y: u16, width: u16, height: u16) -> ironrdp_pdu::codecs::rfx::RfxRectangle {
