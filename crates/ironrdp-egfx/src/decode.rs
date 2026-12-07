@@ -277,6 +277,28 @@ pub type DecoderResult<T> = Result<T, DecoderError>;
 // H.264 Decoder Trait
 // ============================================================================
 
+/// The only desktop size supported by the native AVC420 surface.
+pub const NATIVE_AVC420_WIDTH: u16 = 3_840;
+pub const NATIVE_AVC420_HEIGHT: u16 = 2_160;
+
+/// One clipped paint on the native surface and its source picture origin.
+#[derive(PartialEq, Eq)]
+#[repr(C)]
+pub struct NativePaint {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub source_x: u32,
+    pub source_y: u32,
+}
+
+/// The picture either updated the native surface or has already been decoded for ordinary compositing.
+pub enum NativeAvc420 {
+    Applied,
+    Cpu(DecodedFrame),
+}
+
 /// Trait for H.264 (AVC) decoders
 ///
 /// Implement this trait to provide H.264 decode capability to the
@@ -304,6 +326,29 @@ pub type DecoderResult<T> = Result<T, DecoderError>;
 /// }
 /// ```
 pub trait H264Decoder: Send {
+    /// Whether this decoder can accept a complete desktop seed for native AVC420.
+    fn native_desktop(&self) -> bool {
+        false
+    }
+
+    fn apply_native_avc420(&mut self, _data: &[u8], _parts: &[NativePaint]) -> DecoderResult<NativeAvc420> {
+        Err(DecoderError::msg("native apply not implemented"))
+    }
+
+    fn native_materialise(&mut self) -> DecoderResult<Vec<u8>> {
+        Err(DecoderError::msg("native readback not implemented"))
+    }
+
+    /// Takes the last published native base for the ordinary output, leaving any unfinished working frame separate.
+    fn take_completed_native_rgba(&mut self) -> DecoderResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// None indicates that consumers are holding every slot in the bounded snapshot pool.
+    fn native_snapshot(&mut self) -> DecoderResult<Option<Box<dyn core::any::Any + Send>>> {
+        Err(DecoderError::msg("native snapshot not implemented"))
+    }
+
     /// Decode H.264 NAL units, as an Annex B byte stream or in AVC format
     /// (4-byte BE length prefix), into an RGBA bitmap.
     ///

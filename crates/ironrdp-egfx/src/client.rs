@@ -474,6 +474,9 @@ pub struct GraphicsPipelineClient {
     compositor: Compositor,
     current_frame_id: Option<u32>,
     total_frames_decoded: u32,
+    native_owner: Option<u16>,
+    native_dirty: bool,
+    ready_native: Option<Box<dyn core::any::Any + Send>>,
     pending_output_reset: Option<(u16, u16)>,
 
     persistent_cache: Option<Box<dyn PersistentCacheStore>>,
@@ -511,6 +514,9 @@ impl GraphicsPipelineClient {
             compositor: Compositor::default(),
             current_frame_id: None,
             total_frames_decoded: 0,
+            native_owner: None,
+            native_dirty: false,
+            ready_native: None,
             pending_output_reset: None,
             persistent_cache: None,
             cache_import_attempted: false,
@@ -666,6 +672,64 @@ impl GraphicsPipelineClient {
 
     // ========================================================================
     // PDU Handlers
+
+    /// Takes ownership of the complete native picture once, after EndFrame.
+    pub fn take_native_picture(&mut self) -> Option<Box<dyn core::any::Any + Send>> {
+        self.ready_native.take()
+    }
+
+    fn whole_native_desktop() -> ExclusiveRectangle {
+        ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: crate::decode::NATIVE_AVC420_WIDTH,
+            bottom: crate::decode::NATIVE_AVC420_HEIGHT,
+        }
+    }
+
+    /// A legacy write is immediate, even if a GFX frame is still open. Seed it
+    /// from the last completed display. The separate GFX surface below already
+    /// contains the pending regions, which remain hidden until EndFrame.
+    pub fn take_native_desktop_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
+        self.materialise_native()?;
+        self.take_completed_native_base()
+    }
+
+    pub fn take_ordinary_graphics_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
+        if !self.compositor.has_ready_desktop_damage() || self.native_owner.is_some() {
+            return Ok(None);
+        }
+        self.take_completed_native_base()
+    }
+
+    fn take_completed_native_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
+        let Some(decoder) = self.h264_decoder.as_mut() else {
+            return Ok(None);
+        };
+        decoder
+            .take_completed_native_rgba()
+            .map(|rgba| rgba.map(|rgba| (Self::whole_native_desktop(), rgba)))
+            .map_err(|error| pdu_other_err!("completed native desktop", source: error))
+    }
+
+    fn materialise_native(&mut self) -> PduResult<()> {
+        let Some(surface) = self.native_owner else {
+            return Ok(());
+        };
+        let decoder = self
+            .h264_decoder
+            .as_mut()
+            .ok_or_else(|| pdu_other_err!("missing native decoder"))?;
+        let rgba = decoder
+            .native_materialise()
+            .map_err(|error| pdu_other_err!("native handback", source: error))?;
+        self.compositor
+            .restore_surface_bitmap(surface, &Self::whole_native_desktop(), &rgba);
+        self.native_owner = None;
+        self.native_dirty = false;
+        self.ready_native = None;
+        Ok(())
+    }
     // ========================================================================
 
     fn process_messages(&mut self, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
@@ -698,6 +762,20 @@ impl GraphicsPipelineClient {
         // MS-RDPEGFX 3.3.5.19 ignores all pre-confirmation server messages, including ResetGraphics.
         if self.state == ClientState::Resetting && !matches!(pdu, GfxPdu::CapabilitiesConfirm(_)) {
             return Ok(Vec::new());
+        }
+        let native_compatible = match &pdu {
+            GfxPdu::StartFrame(_) | GfxPdu::EndFrame(_) => true,
+            GfxPdu::WireToSurface1(wire) => {
+                wire.codec_id == Codec1Type::Avc420 && self.native_owner == Some(wire.surface_id)
+            }
+            _ => false,
+        };
+        if matches!(pdu, GfxPdu::ResetGraphics(_)) {
+            self.native_owner = None;
+            self.native_dirty = false;
+            self.ready_native = None;
+        } else if self.native_owner.is_some() && !native_compatible {
+            self.materialise_native()?;
         }
         match pdu {
             GfxPdu::CapabilitiesConfirm(confirm) => {
@@ -1238,9 +1316,79 @@ impl GraphicsPipelineClient {
             return Ok(());
         };
 
+        let full = Self::whole_native_desktop();
+        let full_refresh = stream.rectangles.contains(&full) || (stream.rectangles.is_empty() && *dest_rect == full);
+        let can_native = self.codec_caps.avc420
+            && decoder.native_desktop()
+            && self.current_frame_id.is_some()
+            && self.compositor.single_opaque_4k_output(surface_id)
+            && self
+                .surfaces
+                .get(&surface_id)
+                .is_some_and(|surface| surface.pixel_format == PixelFormat::XRgb)
+            && (self.native_owner == Some(surface_id) || full_refresh)
+            && stream.rectangles.len() <= 256
+            && stream
+                .rectangles
+                .iter()
+                .map(|region| {
+                    u64::from(region.right.min(full.right).saturating_sub(region.left))
+                        * u64::from(region.bottom.min(full.bottom).saturating_sub(region.top))
+                })
+                .sum::<u64>()
+                <= 2 * u64::from(full.right) * u64::from(full.bottom)
+            && dest_rect.right <= full.right
+            && dest_rect.bottom <= full.bottom;
+        let fallback = if can_native {
+            let paint = |region: &ExclusiveRectangle, origin: bool| {
+                let right = region.right.min(full.right);
+                let bottom = region.bottom.min(full.bottom);
+                (region.left < right && region.top < bottom).then(|| crate::decode::NativePaint {
+                    x: u32::from(region.left),
+                    y: u32::from(region.top),
+                    width: u32::from(right - region.left),
+                    height: u32::from(bottom - region.top),
+                    source_x: if origin { 0 } else { u32::from(region.left) },
+                    source_y: if origin { 0 } else { u32::from(region.top) },
+                })
+            };
+            let repairs: Vec<_> = if stream.rectangles.is_empty() {
+                paint(dest_rect, true).into_iter().collect()
+            } else {
+                stream
+                    .rectangles
+                    .iter()
+                    .filter_map(|region| paint(region, false))
+                    .collect()
+            };
+            match decoder
+                .apply_native_avc420(stream.data, &repairs)
+                .map_err(|error| pdu_other_err!("native AVC420", source: error))?
+            {
+                crate::decode::NativeAvc420::Applied => {
+                    self.native_owner = Some(surface_id);
+                    for repair in &repairs {
+                        self.compositor.record_native_damage(surface_id, repair);
+                    }
+                    self.native_dirty |= !repairs.is_empty();
+                    return Ok(());
+                }
+                crate::decode::NativeAvc420::Cpu(frame) => Some(frame),
+            }
+        } else {
+            None
+        };
+        self.materialise_native()?;
+        let decoder = self
+            .h264_decoder
+            .as_mut()
+            .ok_or_else(|| pdu_other_err!("missing AVC420 decoder"))?;
+
         // A decoder returning YUV planes is converted with the transform MS-RDPEGFX
         // specifies, whatever matrix it would convert with itself.
-        let frame = if decoder.supports_yuv420() {
+        let frame = if let Some(frame) = fallback {
+            Ok(frame)
+        } else if decoder.supports_yuv420() {
             decoder.decode_yuv420(stream.data).map(|picture| picture.to_rgba())
         } else {
             decoder.decode(stream.data)
@@ -1931,8 +2079,39 @@ impl GraphicsPipelineClient {
 
         self.progressive_decoder.end_frame();
 
-        // Commit the frame's compositor deltas so `drain_output` can surface them.
-        self.compositor.end_frame();
+        if let Some(surface) = self.native_owner {
+            self.compositor.discard_native_surface_damage();
+            if self.native_dirty {
+                self.ready_native = None;
+                let decoder = self
+                    .h264_decoder
+                    .as_mut()
+                    .ok_or_else(|| pdu_other_err!("missing native decoder"))?;
+                match decoder
+                    .native_snapshot()
+                    .map_err(|error| pdu_other_err!("native snapshot", source: error))?
+                {
+                    Some(snapshot) => self.ready_native = Some(snapshot),
+                    None => {
+                        // Frame is complete, so the entire native surface can become the next
+                        // ordinary desktop. No consumer sees an old buffer re-used or reordered.
+                        let rgba = decoder
+                            .native_materialise()
+                            .map_err(|error| pdu_other_err!("native pressure handback", source: error))?;
+                        if !self.compositor.commit_native_fallback(surface, rgba) {
+                            return Err(pdu_other_err!(
+                                "native pressure handback exceeds the desktop output budget"
+                            ));
+                        }
+                        self.native_owner = None;
+                    }
+                }
+                self.native_dirty = false;
+            }
+        } else {
+            self.ready_native = None;
+            self.compositor.end_frame();
+        }
 
         self.handler.on_frame_complete(frame_id);
 
@@ -1999,6 +2178,9 @@ impl DvcProcessor for GraphicsPipelineClient {
     }
 
     fn close(&mut self, _channel_id: u32) {
+        self.native_owner = None;
+        self.native_dirty = false;
+        self.ready_native = None;
         self.save_persistent_cache();
         self.state = ClientState::Closed;
         self.handler.on_close();

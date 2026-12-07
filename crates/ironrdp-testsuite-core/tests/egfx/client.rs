@@ -1493,3 +1493,132 @@ fn rect(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
         bottom,
     }
 }
+
+const NATIVE_WIDTH: u16 = ironrdp_egfx::decode::NATIVE_AVC420_WIDTH;
+const NATIVE_HEIGHT: u16 = ironrdp_egfx::decode::NATIVE_AVC420_HEIGHT;
+const NATIVE_COLOUR: [u8; 4] = [41, 104, 193, 255];
+const STOCK_COLOUR: [u8; 4] = [12, 19, 27, 255];
+
+struct HeldSnapshotDecoder;
+
+impl H264Decoder for HeldSnapshotDecoder {
+    fn decode(&mut self, _data: &[u8]) -> DecoderResult<DecodedFrame> {
+        let area = usize::from(NATIVE_WIDTH) * usize::from(NATIVE_HEIGHT);
+        Ok(DecodedFrame::new(
+            STOCK_COLOUR.repeat(area),
+            u32::from(NATIVE_WIDTH),
+            u32::from(NATIVE_HEIGHT),
+        ))
+    }
+
+    fn native_desktop(&self) -> bool {
+        true
+    }
+
+    fn apply_native_avc420(
+        &mut self,
+        _data: &[u8],
+        _parts: &[ironrdp_egfx::decode::NativePaint],
+    ) -> DecoderResult<ironrdp_egfx::decode::NativeAvc420> {
+        Ok(ironrdp_egfx::decode::NativeAvc420::Applied)
+    }
+
+    fn native_materialise(&mut self) -> DecoderResult<Vec<u8>> {
+        Ok(NATIVE_COLOUR.repeat(usize::from(NATIVE_WIDTH) * usize::from(NATIVE_HEIGHT)))
+    }
+
+    fn native_snapshot(&mut self) -> DecoderResult<Option<Box<dyn core::any::Any + Send>>> {
+        Ok(None)
+    }
+}
+
+fn full_avc420_picture(client: &mut GraphicsPipelineClient, confirm: GfxPdu) -> ExclusiveRectangle {
+    client.start(0).expect("advertise graphics capabilities");
+    let full = ExclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: NATIVE_WIDTH,
+        bottom: NATIVE_HEIGHT,
+    };
+    let coded = ironrdp_egfx::pdu::Avc420BitmapStream {
+        rectangles: Vec::new(),
+        quant_qual_vals: Vec::new(),
+        data: &[1],
+    };
+    let pdus = [
+        confirm,
+        GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: u32::from(NATIVE_WIDTH),
+            height: u32::from(NATIVE_HEIGHT),
+            monitors: Vec::new(),
+        }),
+        create_surface(1, NATIVE_WIDTH, NATIVE_HEIGHT),
+        GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+            surface_id: 1,
+            output_origin_x: 0,
+            output_origin_y: 0,
+        }),
+        GfxPdu::StartFrame(StartFramePdu {
+            timestamp: Timestamp {
+                milliseconds: 0,
+                seconds: 0,
+                minutes: 0,
+                hours: 0,
+            },
+            frame_id: 1,
+        }),
+        GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id: 1,
+            codec_id: Codec1Type::Avc420,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: full.clone(),
+            bitmap_data: encode_vec(&coded).unwrap(),
+        }),
+    ];
+    for pdu in pdus {
+        client.process(0, &encode_for_process(&pdu)).unwrap();
+    }
+    let messages = client
+        .process(0, &encode_for_process(&GfxPdu::EndFrame(EndFramePdu { frame_id: 1 })))
+        .unwrap();
+    assert!(messages.iter().any(|message| {
+        let bytes = encode_vec(message.as_ref()).unwrap();
+        matches!(GfxPdu::decode(&mut ReadCursor::new(&bytes)),
+                 Ok(GfxPdu::FrameAcknowledge(ack)) if ack.frame_id == 1)
+    }));
+    full
+}
+
+#[test]
+fn exhausted_native_snapshot_publishes_the_completed_ordinary_frame() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(HeldSnapshotDecoder)));
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8_1 {
+        flags: CapabilitiesV81Flags::AVC420_ENABLED,
+    }));
+    let full = full_avc420_picture(&mut client, confirm);
+    // oracle: the fake decoder's completed retained framebuffer, independent of the compositor.
+    let output = client.drain_output();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].region, full);
+    assert_eq!(
+        output[0].data.len(),
+        usize::from(NATIVE_WIDTH) * usize::from(NATIVE_HEIGHT) * 4
+    );
+    assert!(output[0].data.chunks_exact(4).all(|pixel| pixel == NATIVE_COLOUR));
+    assert!(client.take_native_picture().is_none());
+}
+
+#[test]
+fn absent_avc420_capability_cannot_select_native_output() {
+    let mut client = GraphicsPipelineClient::new(Box::new(TestHandler::new()), Some(Box::new(HeldSnapshotDecoder)));
+    let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8 {
+        flags: CapabilitiesV8Flags::empty(),
+    }));
+    let full = full_avc420_picture(&mut client, confirm);
+    // oracle: the decoder's ordinary bitmap, independent of native ownership.
+    let output = client.drain_output();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].region, full);
+    assert!(output[0].data.chunks_exact(4).all(|pixel| pixel == STOCK_COLOUR));
+    assert!(client.take_native_picture().is_none());
+}

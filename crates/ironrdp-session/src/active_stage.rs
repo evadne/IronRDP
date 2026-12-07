@@ -238,6 +238,21 @@ impl ActiveStage {
         frame: &[u8],
         received_at: Option<MonotonicInstant>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.process_with_desktop_base(image, action, frame, received_at, |_, _| Ok(None))
+    }
+
+    /// Supply a complete framebuffer before a checked legacy desktop write.
+    pub fn process_with_desktop_base(
+        &mut self,
+        image: &mut DecodedImage,
+        action: Action,
+        frame: &[u8],
+        received_at: Option<MonotonicInstant>,
+        mut desktop_base: impl FnMut(
+            &mut DrdynvcClient,
+            &DecodedImage,
+        ) -> SessionResult<Option<(ExclusiveRectangle, Vec<u8>)>>,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
         self.damage_regions.clear();
         let opened;
         let frame = match &self.standard_security {
@@ -247,7 +262,7 @@ impl ActiveStage {
             }
             None => frame,
         };
-        let stage_outputs = self.process_opened(image, action, frame, received_at)?;
+        let stage_outputs = self.process_opened(image, action, frame, received_at, &mut desktop_base)?;
         self.seal_outputs(stage_outputs)
     }
 
@@ -257,6 +272,10 @@ impl ActiveStage {
         action: Action,
         frame: &[u8],
         received_at: Option<MonotonicInstant>,
+        desktop_base: &mut impl FnMut(
+            &mut DrdynvcClient,
+            &DecodedImage,
+        ) -> SessionResult<Option<(ExclusiveRectangle, Vec<u8>)>>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
@@ -265,9 +284,15 @@ impl ActiveStage {
                 // the entire frame as opened.
                 self.x224_processor.record_bandwidth_bytes(frame.len());
                 let mut output = WriteBuf::new();
-                let processor_updates =
-                    self.fast_path_processor
-                        .process(image, frame, &mut output, &mut self.bulk_decompressor)?;
+                let mut prepare =
+                    |image: &mut DecodedImage| apply_desktop_base(&mut self.x224_processor, image, desktop_base);
+                let processor_updates = self.fast_path_processor.process_with_desktop_base(
+                    image,
+                    frame,
+                    &mut output,
+                    &mut self.bulk_decompressor,
+                    &mut prepare,
+                )?;
                 (
                     vec![ActiveStageOutput::ResponseFrame(output.into_inner())],
                     processor_updates,
@@ -283,11 +308,12 @@ impl ActiveStage {
                 for output in x224_outputs {
                     match output {
                         x224::ProcessorOutput::GraphicsUpdate(data) => {
-                            let (updates, windowing_orders) = process_slow_path_graphics(
+                            let (updates, windowing_orders) = process_slow_path_graphics_with_desktop_base(
                                 &mut self.fast_path_processor,
                                 image,
                                 self.window_support_level,
                                 &data,
+                                &mut |image| apply_desktop_base(&mut self.x224_processor, image, desktop_base),
                             )?;
                             processor_updates.extend(updates);
                             if let Some(windowing_orders) = windowing_orders {
@@ -1131,12 +1157,61 @@ impl core::fmt::Display for GracefulDisconnectReason {
     }
 }
 
-/// Parse and process a slow-path graphics update through the shared bitmap pipeline.
+fn apply_desktop_base(
+    x224: &mut x224::Processor,
+    image: &mut DecodedImage,
+    provide: &mut impl FnMut(&mut DrdynvcClient, &DecodedImage) -> SessionResult<Option<(ExclusiveRectangle, Vec<u8>)>>,
+) -> SessionResult<Option<InclusiveRectangle>> {
+    let Some(channel) = x224.get_svc_processor_mut::<DrdynvcClient>() else {
+        return Ok(None);
+    };
+    let Some((area, rgba)) = provide(channel, image)? else {
+        return Ok(None);
+    };
+    install_desktop_base(image, area, rgba).map(Some)
+}
+
+/// Install one validated whole desktop before applying its later changes.
+pub fn install_desktop_base(
+    image: &mut DecodedImage,
+    area: ExclusiveRectangle,
+    rgba: Vec<u8>,
+) -> SessionResult<InclusiveRectangle> {
+    let expected_size = usize::from(image.width())
+        .checked_mul(usize::from(image.height()))
+        .and_then(|pixels| pixels.checked_mul(4));
+    if area.left != 0
+        || area.top != 0
+        || area.right != image.width()
+        || area.bottom != image.height()
+        || Some(rgba.len()) != expected_size
+    {
+        return Err(SessionError::general("Incomplete legacy desktop base"));
+    }
+    composite_graphics_updates(image, [(area, rgba)])?
+        .0
+        .ok_or_else(|| SessionError::general("Missing complete desktop base"))
+}
+
+#[cfg(test)]
 fn process_slow_path_graphics(
     fast_path_processor: &mut fast_path::Processor,
     image: &mut DecodedImage,
     window_support_level: Option<WindowSupportLevel>,
     data: &[u8],
+) -> SessionResult<(Vec<UpdateKind>, Option<Vec<WindowingOrder>>)> {
+    process_slow_path_graphics_with_desktop_base(fast_path_processor, image, window_support_level, data, &mut |_| {
+        Ok(None)
+    })
+}
+
+/// Parse and process a slow-path graphics update through the shared bitmap pipeline.
+fn process_slow_path_graphics_with_desktop_base(
+    fast_path_processor: &mut fast_path::Processor,
+    image: &mut DecodedImage,
+    window_support_level: Option<WindowSupportLevel>,
+    data: &[u8],
+    prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
 ) -> SessionResult<(Vec<UpdateKind>, Option<Vec<WindowingOrder>>)> {
     let mut src = ReadCursor::new(data);
     let update_type = slow_path::read_graphics_update_type(&mut src).map_err(SessionError::decode)?;
@@ -1145,7 +1220,7 @@ fn process_slow_path_graphics(
         GraphicsUpdateType::Bitmap => {
             let bitmap = slow_path::decode_slow_path_bitmap(&mut src).map_err(SessionError::decode)?;
             fast_path_processor
-                .process_bitmap_update(image, bitmap)
+                .process_bitmap_update_with_desktop_base(image, bitmap, prepare)
                 .map(|updates| (updates, None))
         }
         GraphicsUpdateType::Orders => {

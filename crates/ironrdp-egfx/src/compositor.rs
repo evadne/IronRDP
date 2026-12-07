@@ -236,6 +236,65 @@ pub(crate) struct Compositor {
 }
 
 impl Compositor {
+    pub(crate) fn single_opaque_4k_output(&self, id: u16) -> bool {
+        self.output_width == crate::decode::NATIVE_AVC420_WIDTH
+            && self.output_height == crate::decode::NATIVE_AVC420_HEIGHT
+            && self.surfaces.len() == 1
+            && self.surfaces.get(&id).is_some_and(|surface| {
+                surface.width == crate::decode::NATIVE_AVC420_WIDTH
+                    && surface.height == crate::decode::NATIVE_AVC420_HEIGHT
+                    && !surface.has_alpha
+                    && surface.window.is_none()
+                    && surface.mapping.is_some_and(|mapping| {
+                        mapping.origin == (0, 0)
+                            && mapping.target_width == u32::from(crate::decode::NATIVE_AVC420_WIDTH)
+                            && mapping.target_height == u32::from(crate::decode::NATIVE_AVC420_HEIGHT)
+                    })
+            })
+    }
+
+    pub(crate) fn record_native_damage(&mut self, surface: u16, part: &crate::decode::NativePaint) {
+        // NativePaint was derived from an in-bounds RDP rectangle.
+        self.record_dirty(
+            surface,
+            part.x as u16,
+            part.y as u16,
+            part.width as u16,
+            part.height as u16,
+        );
+    }
+
+    /// Commit one fully realised native frame to the ordinary surface and
+    /// move the readback into the output queue without taking another copy.
+    pub(crate) fn commit_native_fallback(&mut self, surface: u16, rgba: Vec<u8>) -> bool {
+        if !self.single_opaque_4k_output(surface) {
+            return false;
+        }
+        let region = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: self.output_width,
+            bottom: self.output_height,
+        };
+        let expected = usize::from(self.output_width) * usize::from(self.output_height) * 4;
+        if rgba.len() != expected || !self.charge(expected) {
+            return false;
+        }
+        self.restore_surface_bitmap(surface, &region, &rgba);
+        self.ready.push(OutputUpdate { region, data: rgba });
+        true
+    }
+
+    pub(crate) fn has_ready_desktop_damage(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    pub(crate) fn discard_native_surface_damage(&mut self) {
+        let released = self.frame.len() * size_of::<DirtyRegion>();
+        self.frame.clear();
+        self.release(released);
+    }
+
     /// Discard channel pixels while retaining the last announced output extent.
     pub(crate) fn reset_protocol(&mut self) {
         *self = Self {
@@ -463,6 +522,19 @@ impl Compositor {
     /// `rgba` is expected to be `dest.width() * dest.height() * 4` bytes; short or
     /// long buffers are handled defensively by the row-wise blit.
     pub(crate) fn apply_bitmap(&mut self, surface_id: u16, dest: &ExclusiveRectangle, rgba: &[u8]) {
+        self.restore_surface_bitmap(surface_id, dest, rgba);
+        self.record_dirty(
+            surface_id,
+            dest.left,
+            dest.top,
+            dest.right.saturating_sub(dest.left),
+            dest.bottom.saturating_sub(dest.top),
+        );
+    }
+
+    /// Restore the compositor's retained surface before a legacy write. The
+    /// output base is installed separately, before the write, at the same boundary.
+    pub(crate) fn restore_surface_bitmap(&mut self, surface_id: u16, dest: &ExclusiveRectangle, rgba: &[u8]) {
         let x = dest.left;
         let y = dest.top;
         let w = dest.right.saturating_sub(dest.left);
@@ -476,7 +548,6 @@ impl Compositor {
                 blit_region(surface.canvas_mut(), x, y, w, h, rgba);
             }
         }
-        self.record_dirty(surface_id, x, y, w, h);
     }
 
     /// Replace the alpha channel of a surface sub-rectangle with an `ALPHACODEC_BITMAP_STREAM`

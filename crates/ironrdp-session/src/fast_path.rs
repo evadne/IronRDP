@@ -171,6 +171,17 @@ impl Processor {
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
     ) -> SessionResult<Vec<UpdateKind>> {
+        self.process_with_desktop_base(image, input, output, bulk_decompressor, &mut |_| Ok(None))
+    }
+
+    pub(crate) fn process_with_desktop_base(
+        &mut self,
+        image: &mut DecodedImage,
+        input: &[u8],
+        output: &mut WriteBuf,
+        bulk_decompressor: &mut Option<BulkCompressor>,
+        prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
+    ) -> SessionResult<Vec<UpdateKind>> {
         let mut processor_updates = Vec::new();
 
         if let Some((x, y)) = self.mouse_pos_update.take() {
@@ -187,7 +198,7 @@ impl Processor {
         // A single FastPath output PDU can contain multiple updates.
         // Loop over all updates within the PDU payload.
         while !input.is_empty() {
-            let update_result = self.process_single_update(&mut input, image, output, bulk_decompressor)?;
+            let update_result = self.process_single_update(&mut input, image, output, bulk_decompressor, prepare)?;
             processor_updates.extend(update_result);
         }
 
@@ -201,6 +212,7 @@ impl Processor {
         image: &mut DecodedImage,
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
+        prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
     ) -> SessionResult<Vec<UpdateKind>> {
         let mut processor_updates = Vec::new();
 
@@ -257,12 +269,21 @@ impl Processor {
             }
             Ok(FastPathUpdate::SurfaceCommands(surface_commands)) => {
                 trace!("Received Surface Commands: {} pieces", surface_commands.len());
+                if surface_commands.iter().any(|command| {
+                    matches!(
+                        command,
+                        SurfaceCommand::SetSurfaceBits(_) | SurfaceCommand::StreamSurfaceBits(_)
+                    )
+                }) && let Some(region) = prepare(image)?
+                {
+                    processor_updates.push(UpdateKind::Region(region));
+                }
                 let update_region = self.process_surface_commands(image, output, surface_commands)?;
                 processor_updates.push(UpdateKind::Region(update_region));
             }
             Ok(FastPathUpdate::Bitmap(bitmap_update)) => {
                 trace!("Received bitmap update");
-                let updates = self.process_bitmap_update(image, bitmap_update)?;
+                let updates = self.process_bitmap_update_with_desktop_base(image, bitmap_update, prepare)?;
                 processor_updates.extend(updates);
             }
             Ok(FastPathUpdate::Pointer(update)) => {
@@ -357,8 +378,22 @@ impl Processor {
         image: &mut DecodedImage,
         bitmap_update: BitmapUpdateData<'_>,
     ) -> SessionResult<Vec<UpdateKind>> {
+        self.process_bitmap_update_with_desktop_base(image, bitmap_update, &mut |_| Ok(None))
+    }
+
+    pub(crate) fn process_bitmap_update_with_desktop_base(
+        &mut self,
+        image: &mut DecodedImage,
+        bitmap_update: BitmapUpdateData<'_>,
+        prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
+    ) -> SessionResult<Vec<UpdateKind>> {
+        let base = if bitmap_update.rectangles.is_empty() {
+            None
+        } else {
+            prepare(image)?
+        };
         let mut buf = Vec::new();
-        let mut update_kind = UpdateKind::None;
+        let mut update_kind = base.map_or(UpdateKind::None, UpdateKind::Region);
 
         for update in bitmap_update.rectangles {
             trace!("{update:?}");
