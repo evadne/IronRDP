@@ -335,10 +335,11 @@ impl Compositor {
         !self.ready.is_empty()
     }
 
-    pub(crate) fn discard_native_surface_damage(&mut self) {
+    /// Take the protocol's damage for a completed native desktop.
+    pub(crate) fn take_native_surface_damage(&mut self) -> Vec<ExclusiveRectangle> {
         let released = self.frame.len() * size_of::<DirtyRegion>();
-        self.frame.clear();
         self.release(released);
+        self.frame.drain(..).map(|damage| damage.rect).collect()
     }
 
     /// Discard channel pixels while retaining the last announced output extent.

@@ -464,6 +464,8 @@ pub struct CompletedNativePicture {
     pub frame_id: Option<u32>,
     /// The native writes that produced this frame.
     pub codec: NativePictureCodec,
+    /// The frame's writes in desktop coordinates.
+    pub damage: Vec<ExclusiveRectangle>,
     /// The decoder's retained, complete native buffer.
     pub buffer: Box<dyn core::any::Any + Send>,
 }
@@ -924,7 +926,7 @@ impl GraphicsPipelineClient {
     }
 
     fn complete_packed(&mut self, surface: u16, frame_id: Option<u32>) -> PduResult<()> {
-        self.compositor.discard_native_surface_damage();
+        let damage = self.compositor.take_native_surface_damage();
         let Some(codec) = self.native_packed.painted.take() else {
             return Ok(());
         };
@@ -940,6 +942,7 @@ impl GraphicsPipelineClient {
             Some(buffer) => Some(CompletedNativePicture {
                 frame_id,
                 codec,
+                damage,
                 buffer,
             }),
             None => {
@@ -2340,7 +2343,7 @@ impl GraphicsPipelineClient {
         if let Some(surface) = self.native_packed.owner {
             self.complete_packed(surface, matched_frame_id)?;
         } else if let Some(surface) = self.native_owner {
-            self.compositor.discard_native_surface_damage();
+            let damage = self.compositor.take_native_surface_damage();
             if self.native_dirty {
                 self.ready_native = None;
                 let decoder = self
@@ -2357,6 +2360,7 @@ impl GraphicsPipelineClient {
                         self.ready_native = Some(CompletedNativePicture {
                             frame_id: matched_frame_id,
                             codec: NativePictureCodec::Avc420,
+                            damage,
                             buffer,
                         });
                     }

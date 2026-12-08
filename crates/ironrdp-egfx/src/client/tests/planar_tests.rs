@@ -147,6 +147,19 @@ fn raw_bgrx_and_planar_share_one_ordered_commit() {
 }
 
 #[test]
+// oracle: spec MS-RDPEGFX §3.3.5.1; one new destination pixel after an earlier completed frame.
+fn native_snapshot_has_the_protocol_damage_for_this_frame() {
+    let mut client = new_desktop(false);
+    commit_red(&mut client);
+    start_frame(&mut client, 8);
+    draw(&mut client, 1, GREEN);
+    end_frame(&mut client, 8);
+    let frame = client.take_completed_native_picture().unwrap();
+    assert_eq!(frame.damage, [region(1)]);
+    assert_eq!(&frame.buffer.downcast::<Vec<u8>>().unwrap()[..8], [RED, GREEN].concat());
+}
+
+#[test]
 // oracle: spec MS-RDPEGFX §3.3.5.12; the open graphics frame has no published pixels.
 fn classic_draw_takes_completed_native_base_while_open_planar_frame_stays_separate() {
     let mut client = new_desktop(false);
