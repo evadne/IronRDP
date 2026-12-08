@@ -479,18 +479,33 @@ impl Processor {
                     // structure ([MS-RDPEGDI] section 2.2.2.5.1).
                     debug!("32 bpp compressed RDP6_BITMAP_STREAM");
 
-                    match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
-                        update.bitmap_data,
-                        &mut buf,
-                        usize::from(update.width),
-                        usize::from(update.height),
-                    ) {
-                        // RDP6 bitmap streams are bottom-up, so reverse them while decoding to
-                        // keep the framebuffer top-down. This matches FreeRDP's GDI frontend,
-                        // which passes `vFlip = TRUE` to its planar bitmap decoder.
-                        Ok(()) => apply_bitmap(image.apply_rgb24(&buf, &update_rectangle, update.width, true))?,
-                        Err(err) => {
-                            warn!("Invalid RDP6_BITMAP_STREAM: {err}");
+                    let width = usize::from(update.width);
+                    let height = usize::from(update.height);
+                    let planes = if image.pixel_format() == PixelFormat::BgrX32 {
+                        self.bitmap_stream_decoder
+                            .decode_rgb_planes(update.bitmap_data, width, height)
+                    } else {
+                        Ok(None)
+                    };
+                    match planes {
+                        Ok(Some(planes)) => {
+                            apply_bitmap(image.apply_rgb_planes_to_bgrx(planes, &update_rectangle, update.width))?
+                        }
+                        Ok(None) => match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
+                            update.bitmap_data,
+                            &mut buf,
+                            width,
+                            height,
+                        ) {
+                            // RDP6 bitmap streams are bottom-up and the framebuffer is top-down.
+                            Ok(()) => apply_bitmap(image.apply_rgb24(&buf, &update_rectangle, update.width, true))?,
+                            Err(error) => {
+                                warn!(%error, "Invalid RDP6_BITMAP_STREAM");
+                                None
+                            }
+                        },
+                        Err(error) => {
+                            warn!(%error, "Invalid RDP6_BITMAP_STREAM");
                             None
                         }
                     }

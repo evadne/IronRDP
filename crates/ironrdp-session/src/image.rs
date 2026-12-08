@@ -851,6 +851,40 @@ impl DecodedImage {
         Ok(update_rectangle)
     }
 
+    /// Applies opaque RGB planes in bottom-up order to a validated BGRX bitmap destination.
+    pub(crate) fn apply_rgb_planes_to_bgrx(
+        &mut self,
+        [red, green, blue]: [&[u8]; 3],
+        rectangle: &InclusiveRectangle,
+        source_width: u16,
+    ) -> SessionResult<InclusiveRectangle> {
+        debug_assert_eq!(self.pixel_format, PixelFormat::BgrX32);
+        debug_assert!(self.rect_fits(rectangle));
+        debug_assert!(rectangle.width() <= source_width);
+        Self::require_bitmap_data_size(red, rectangle, source_width, 1)?;
+        Self::require_bitmap_data_size(green, rectangle, source_width, 1)?;
+        Self::require_bitmap_data_size(blue, rectangle, source_width, 1)?;
+        let width = usize::from(rectangle.width());
+        let height = usize::from(rectangle.height());
+        let source_width = usize::from(source_width);
+        let stride = usize::from(self.width) * 4;
+        let left = usize::from(rectangle.left) * 4;
+        let top = usize::from(rectangle.top);
+        let pointer = self.pointer_rendering_begin(rectangle)?;
+        for row in 0..height {
+            let source = (height - row - 1) * source_width;
+            let destination = (top + row) * stride + left;
+            let red = &red[source..source + width];
+            let green = &green[source..source + width];
+            let blue = &blue[source..source + width];
+            let (pixels, _) = self.data[destination..destination + width * 4].as_chunks_mut::<4>();
+            for (((pixel, &b), &g), &r) in pixels.iter_mut().zip(blue).zip(green).zip(red) {
+                *pixel = [b, g, r, 0xff];
+            }
+        }
+        self.pointer_rendering_end(pointer)
+    }
+
     fn apply_rgb24_iter<'a, I>(
         &mut self,
         rgb24: I,

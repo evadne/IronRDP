@@ -128,7 +128,7 @@ impl<'a> BitmapStreamDecoderImpl<'a> {
         })
     }
 
-    fn decompress_planes(&'a self, aux_buffer: &'a mut Vec<u8>) -> Result<&'a [u8], BitmapDecodeError> {
+    fn decompress_planes(&self, aux_buffer: &'a mut Vec<u8>) -> Result<&'a [u8], BitmapDecodeError> {
         let planes = if self.bitmap.header.enable_rle_compression {
             // We don't care for the previous content, just resize it to fit the data
             aux_buffer.resize(self.uncompressed_planes_size, 0);
@@ -305,6 +305,31 @@ fn ycocg_with_cll_to_rgb(cll: u8, y: u8, co: u8, cg: u8) -> Rgb {
 }
 
 impl BitmapStreamDecoder {
+    /// Borrows the decoded red, green and blue planes in stream order.
+    ///
+    /// The alpha plane is validated and discarded, as in the RGB24 decoder.
+    /// Streams using YCoCg require colour conversion and return `Ok(None)`.
+    pub fn decode_rgb_planes<'a>(
+        &'a mut self,
+        bitmap_data: &'a [u8],
+        image_width: usize,
+        image_height: usize,
+    ) -> Result<Option<[&'a [u8]; 3]>, BitmapDecodeError> {
+        let bitmap = decode::<BitmapStreamPdu<'_>>(bitmap_data)?;
+        if !matches!(bitmap.header.color_plane_definition, ColorPlaneDefinition::Argb) {
+            return Ok(None);
+        }
+
+        let decoder = BitmapStreamDecoderImpl::init(bitmap, image_width, image_height)?;
+        let plane_len = decoder.full_plane_size;
+        let planes = decoder.decompress_planes(&mut self.planes_buffer)?;
+        Ok(Some([
+            &planes[..plane_len],
+            &planes[plane_len..plane_len * 2],
+            &planes[plane_len * 2..plane_len * 3],
+        ]))
+    }
+
     /// Performs decoding of bitmap stream PDU from `bitmap_data` and writes decoded rgb24
     /// image to `dst` buffer.
     pub fn decode_bitmap_stream_to_rgb24(

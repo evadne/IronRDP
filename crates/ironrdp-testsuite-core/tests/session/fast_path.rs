@@ -254,6 +254,55 @@ fn render(frame: &[u8]) -> DecodedImage {
     image
 }
 
+// oracle: spec MS-RDPEGDI §3.1.9.1.1 and MS-RDPBCGR §2.2.9.1.1.3.1.2.2
+#[test]
+fn opaque_planar_bitmap_preserves_bottom_up_rows_and_source_stride() {
+    let rectangle = InclusiveRectangle {
+        left: 1,
+        top: 1,
+        right: 2,
+        bottom: 2,
+    };
+    let bitmap = encode_vec(&BitmapUpdateData {
+        rectangles: vec![BitmapData {
+            rectangle: rectangle.clone(),
+            width: 3,
+            height: 2,
+            bits_per_pixel: 32,
+            compression_flags: Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR,
+            compressed_data_header: None,
+            bitmap_data: &[
+                0, // ARGB, without RLE
+                1, 2, 3, 4, 5, 6, // alpha is discarded for opaque BGRX
+                10, 11, 12, 13, 14, 15, // red, bottom row first
+                20, 21, 22, 23, 24, 25, // green
+                30, 31, 32, 33, 34, 35, // blue
+                0,  // pad
+            ],
+        }],
+    })
+    .unwrap();
+    let frame = fastpath_frame(
+        &encode_vec(&FastPathUpdatePdu {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Bitmap,
+            compression_flags: None,
+            compression_type: None,
+            data: &bitmap,
+        })
+        .unwrap(),
+    );
+    let mut image = DecodedImage::new(PixelFormat::BgrX32, 4, 4);
+    let updates = processor()
+        .process(&mut image, &frame, &mut WriteBuf::new(), &mut None)
+        .unwrap();
+    assert!(matches!(updates.as_slice(), [UpdateKind::Region(actual)] if *actual == rectangle));
+    let mut expected = [0; 64];
+    expected[20..28].copy_from_slice(&[33, 23, 13, 255, 34, 24, 14, 255]);
+    expected[36..44].copy_from_slice(&[30, 20, 10, 255, 31, 21, 11, 255]);
+    assert_eq!(image.data(), expected);
+}
+
 #[test]
 fn compressed_fastpath_update_decompresses_like_its_uncompressed_twin() {
     let payload = bitmap_update_payload();
