@@ -124,6 +124,41 @@ pub enum UpdateKind {
     PointerBitmap(Arc<DecodedPointer>),
 }
 
+/// Internal notification detail. Public callers still receive the same bounding update.
+pub(crate) struct ReceivedUpdate {
+    pub(crate) kind: UpdateKind,
+    pub(crate) bitmap_damage: Option<Vec<InclusiveRectangle>>,
+}
+
+impl From<UpdateKind> for ReceivedUpdate {
+    fn from(kind: UpdateKind) -> Self {
+        Self {
+            kind,
+            bitmap_damage: None,
+        }
+    }
+}
+
+// Bound the extra metadata per bitmap update before allocating it. The application
+// accepts at most 256 resulting regions, so retain the established union thereafter.
+const BITMAP_DAMAGE_INPUT_LIMIT: usize = 4096;
+const BITMAP_DAMAGE_OUTPUT_LIMIT: usize = 256;
+
+fn coalesce_bitmap_stripes(mut regions: Vec<InclusiveRectangle>) -> Option<Vec<InclusiveRectangle>> {
+    regions.sort_unstable_by_key(|region| (region.left, region.right, region.top, region.bottom));
+    regions.dedup_by(|next, current| {
+        if next.left == current.left && next.right == current.right && next.top <= current.bottom.saturating_add(1) {
+            current.bottom = current.bottom.max(next.bottom);
+            true
+        } else {
+            false
+        }
+    });
+    (2..=BITMAP_DAMAGE_OUTPUT_LIMIT)
+        .contains(&regions.len())
+        .then_some(regions)
+}
+
 pub struct Processor {
     complete_data: CompleteData,
     rfx_handler: rfx::DecodingContext,
@@ -171,7 +206,8 @@ impl Processor {
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
     ) -> SessionResult<Vec<UpdateKind>> {
-        self.process_with_desktop_base(image, input, output, bulk_decompressor, &mut |_| Ok(None))
+        self.process_with_desktop_base(image, input, output, bulk_decompressor, &mut |_| Ok(None), false)
+            .map(|updates| updates.into_iter().map(|update| update.kind).collect())
     }
 
     pub(crate) fn process_with_desktop_base(
@@ -181,12 +217,13 @@ impl Processor {
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
         prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-    ) -> SessionResult<Vec<UpdateKind>> {
+        collect_bitmap_damage: bool,
+    ) -> SessionResult<Vec<ReceivedUpdate>> {
         let mut processor_updates = Vec::new();
 
         if let Some((x, y)) = self.mouse_pos_update.take() {
             if let Some(rect) = image.move_pointer(x, y)? {
-                processor_updates.push(UpdateKind::Region(rect));
+                processor_updates.push(UpdateKind::Region(rect).into());
             }
         }
 
@@ -198,7 +235,14 @@ impl Processor {
         // A single FastPath output PDU can contain multiple updates.
         // Loop over all updates within the PDU payload.
         while !input.is_empty() {
-            let update_result = self.process_single_update(&mut input, image, output, bulk_decompressor, prepare)?;
+            let update_result = self.process_single_update(
+                &mut input,
+                image,
+                output,
+                bulk_decompressor,
+                prepare,
+                collect_bitmap_damage,
+            )?;
             processor_updates.extend(update_result);
         }
 
@@ -213,7 +257,8 @@ impl Processor {
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
         prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-    ) -> SessionResult<Vec<UpdateKind>> {
+        collect_bitmap_damage: bool,
+    ) -> SessionResult<Vec<ReceivedUpdate>> {
         let mut processor_updates = Vec::new();
 
         let raw_update_code = input.remaining().first().map(|header| header & 0x0F);
@@ -236,7 +281,7 @@ impl Processor {
                     payload_length = discarded_bytes,
                     received, expected, "Ignoring truncated Fast-Path visual update PDU"
                 );
-                processor_updates.push(UpdateKind::None);
+                processor_updates.push(UpdateKind::None.into());
                 return Ok(processor_updates);
             }
             Err(error) => return Err(SessionError::decode(error)),
@@ -265,7 +310,7 @@ impl Processor {
         match update {
             Ok(FastPathUpdate::Orders(orders)) => {
                 trace!("Received Fast-Path Orders update");
-                processor_updates.push(UpdateKind::Orders(orders.to_vec()));
+                processor_updates.push(UpdateKind::Orders(orders.to_vec()).into());
             }
             Ok(FastPathUpdate::SurfaceCommands(surface_commands)) => {
                 trace!("Received Surface Commands: {} pieces", surface_commands.len());
@@ -276,19 +321,20 @@ impl Processor {
                     )
                 }) && let Some(region) = prepare(image)?
                 {
-                    processor_updates.push(UpdateKind::Region(region));
+                    processor_updates.push(UpdateKind::Region(region).into());
                 }
                 let update_region = self.process_surface_commands(image, output, surface_commands)?;
-                processor_updates.push(UpdateKind::Region(update_region));
+                processor_updates.push(UpdateKind::Region(update_region).into());
             }
             Ok(FastPathUpdate::Bitmap(bitmap_update)) => {
                 trace!("Received bitmap update");
-                let updates = self.process_bitmap_update_with_desktop_base(image, bitmap_update, prepare)?;
-                processor_updates.extend(updates);
+                let update =
+                    self.process_bitmap_update_with_desktop_base(image, bitmap_update, prepare, collect_bitmap_damage)?;
+                processor_updates.push(update);
             }
             Ok(FastPathUpdate::Pointer(update)) => {
                 let updates = self.process_pointer_update(image, update)?;
-                processor_updates.extend(updates);
+                processor_updates.extend(updates.into_iter().map(ReceivedUpdate::from));
             }
             Ok(FastPathUpdate::Palette(palette_data)) => {
                 trace!("Received palette update");
@@ -301,7 +347,7 @@ impl Processor {
                 match e.kind() {
                     DecodeErrorKind::InvalidField { field, reason, .. } => {
                         warn!(field, reason, "Ignoring invalid Fast-Path update");
-                        processor_updates.push(UpdateKind::None);
+                        processor_updates.push(UpdateKind::None.into());
                     }
                     DecodeErrorKind::NotEnoughBytes { received, expected, .. }
                         if is_visual_update_code(attributes.update_code.as_u8()) =>
@@ -317,7 +363,7 @@ impl Processor {
                         if attributes.update_code == UpdateCode::Bitmap {
                             self.request_bitmap_recovery();
                         }
-                        processor_updates.push(UpdateKind::None);
+                        processor_updates.push(UpdateKind::None.into());
                     }
                     _ => {
                         let mut session_error = SessionError::decode(e);
@@ -378,7 +424,8 @@ impl Processor {
         image: &mut DecodedImage,
         bitmap_update: BitmapUpdateData<'_>,
     ) -> SessionResult<Vec<UpdateKind>> {
-        self.process_bitmap_update_with_desktop_base(image, bitmap_update, &mut |_| Ok(None))
+        self.process_bitmap_update_with_desktop_base(image, bitmap_update, &mut |_| Ok(None), false)
+            .map(|update| vec![update.kind])
     }
 
     pub(crate) fn process_bitmap_update_with_desktop_base(
@@ -386,14 +433,16 @@ impl Processor {
         image: &mut DecodedImage,
         bitmap_update: BitmapUpdateData<'_>,
         prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-    ) -> SessionResult<Vec<UpdateKind>> {
-        let base = if bitmap_update.rectangles.is_empty() {
-            None
-        } else {
-            prepare(image)?
-        };
+        collect_bitmap_damage: bool,
+    ) -> SessionResult<ReceivedUpdate> {
+        let count = bitmap_update.rectangles.len();
+        let mut bounds = if count == 0 { None } else { prepare(image)? };
+        // The prepared native base is a verified whole desktop. Keep it in the
+        // legacy notification and skip precise metadata for this update.
+        let mut bitmap_damage =
+            (collect_bitmap_damage && bounds.is_none() && (2..=BITMAP_DAMAGE_INPUT_LIMIT).contains(&count))
+                .then(|| Vec::with_capacity(count));
         let mut buf = Vec::new();
-        let mut update_kind = base.map_or(UpdateKind::None, UpdateKind::Region);
 
         for update in bitmap_update.rectangles {
             trace!("{update:?}");
@@ -558,16 +607,27 @@ impl Processor {
             };
 
             if let Some(update_rectangle) = applied_rectangle {
-                match update_kind {
-                    UpdateKind::Region(current) => update_kind = UpdateKind::Region(current.union(&update_rectangle)),
-                    _ => update_kind = UpdateKind::Region(update_rectangle),
+                if let Some(regions) = &mut bitmap_damage {
+                    regions.push(update_rectangle.clone());
                 }
+                bounds = Some(match bounds {
+                    Some(current) => current.union(&update_rectangle),
+                    None => update_rectangle,
+                });
             } else {
                 self.request_bitmap_recovery();
             }
         }
 
-        Ok(vec![update_kind])
+        let bitmap_damage = bitmap_damage.and_then(coalesce_bitmap_stripes).filter(|regions| {
+            // A full-width band can already cover a nested marker rectangle.
+            // The existing bounding notification then describes the same pixels.
+            bounds.as_ref().is_some_and(|bounds| !regions.contains(bounds))
+        });
+        Ok(ReceivedUpdate {
+            kind: bounds.map_or(UpdateKind::None, UpdateKind::Region),
+            bitmap_damage,
+        })
     }
 
     /// Process a pointer update, shared between fast-path and slow-path pipelines.
@@ -1114,6 +1174,32 @@ mod tests {
     use ironrdp_graphics::rdp6::{BitmapStreamEncoder, RgbChannels};
 
     use super::*;
+
+    #[test]
+    fn bitmap_damage_bounds_contiguous_stripes_and_disjoint_notifications() {
+        let stripe = |left, top, right, bottom| InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let mut regions = (0..540)
+            .rev()
+            .map(|row| stripe(0, row * 4, 3839, row * 4 + 3))
+            .collect::<Vec<_>>();
+        assert!(coalesce_bitmap_stripes(regions.clone()).is_none());
+        regions.push(stripe(7, 4, 8, 7));
+        assert_eq!(
+            coalesce_bitmap_stripes(regions).unwrap(),
+            [stripe(0, 0, 3839, 2159), stripe(7, 4, 8, 7)]
+        );
+        let mut disjoint = (0..256)
+            .map(|column| stripe(column * 2, 0, column * 2, 0))
+            .collect::<Vec<_>>();
+        assert_eq!(coalesce_bitmap_stripes(disjoint.clone()).unwrap(), disjoint);
+        disjoint.push(stripe(512, 0, 512, 0));
+        assert!(coalesce_bitmap_stripes(disjoint).is_none());
+    }
 
     #[test]
     fn raw_bitmap_removes_byte_padding_without_changing_source_stride() {

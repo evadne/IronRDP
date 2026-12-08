@@ -32,7 +32,7 @@ use ironrdp_rdpei::RdpeiClient;
 use ironrdp_svc::{StaticChannelSet, SvcMessage, SvcProcessor, SvcProcessorMessages};
 use tracing::{debug, warn};
 
-use crate::fast_path::UpdateKind;
+use crate::fast_path::{ReceivedUpdate, UpdateKind};
 use crate::image::DecodedImage;
 use crate::{SessionError, SessionErrorExt as _, SessionResult, fast_path, x224};
 
@@ -292,6 +292,7 @@ impl ActiveStage {
                     &mut output,
                     &mut self.bulk_decompressor,
                     &mut prepare,
+                    true,
                 )?;
                 (
                     vec![ActiveStageOutput::ResponseFrame(output.into_inner())],
@@ -322,7 +323,7 @@ impl ActiveStage {
                         }
                         x224::ProcessorOutput::PointerUpdate(data) => {
                             let updates = process_slow_path_pointer(&mut self.fast_path_processor, image, &data)?;
-                            processor_updates.extend(updates);
+                            processor_updates.extend(updates.into_iter().map(ReceivedUpdate::from));
                         }
                         other => {
                             stage_outputs.push(ActiveStageOutput::try_from(other)?);
@@ -347,7 +348,7 @@ impl ActiveStage {
         };
 
         for update in processor_updates {
-            match update {
+            match update.kind {
                 UpdateKind::None => {}
                 UpdateKind::Orders(data) => {
                     if let Some(windowing_orders) =
@@ -357,7 +358,11 @@ impl ActiveStage {
                     }
                 }
                 UpdateKind::Region(region) => {
-                    self.damage_regions.push(region.clone());
+                    if let Some(regions) = update.bitmap_damage {
+                        self.damage_regions.extend(regions);
+                    } else {
+                        self.damage_regions.push(region.clone());
+                    }
                     stage_outputs.push(ActiveStageOutput::GraphicsUpdate(region));
                 }
                 UpdateKind::PointerDefault => {
@@ -1203,6 +1208,7 @@ fn process_slow_path_graphics(
     process_slow_path_graphics_with_desktop_base(fast_path_processor, image, window_support_level, data, &mut |_| {
         Ok(None)
     })
+    .map(|(updates, orders)| (updates.into_iter().map(|update| update.kind).collect(), orders))
 }
 
 /// Parse and process a slow-path graphics update through the shared bitmap pipeline.
@@ -1212,7 +1218,7 @@ fn process_slow_path_graphics_with_desktop_base(
     window_support_level: Option<WindowSupportLevel>,
     data: &[u8],
     prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-) -> SessionResult<(Vec<UpdateKind>, Option<Vec<WindowingOrder>>)> {
+) -> SessionResult<(Vec<ReceivedUpdate>, Option<Vec<WindowingOrder>>)> {
     let mut src = ReadCursor::new(data);
     let update_type = slow_path::read_graphics_update_type(&mut src).map_err(SessionError::decode)?;
 
@@ -1220,8 +1226,8 @@ fn process_slow_path_graphics_with_desktop_base(
         GraphicsUpdateType::Bitmap => {
             let bitmap = slow_path::decode_slow_path_bitmap(&mut src).map_err(SessionError::decode)?;
             fast_path_processor
-                .process_bitmap_update_with_desktop_base(image, bitmap, prepare)
-                .map(|updates| (updates, None))
+                .process_bitmap_update_with_desktop_base(image, bitmap, prepare, true)
+                .map(|update| (vec![update], None))
         }
         GraphicsUpdateType::Orders => {
             let Some(window_support_level) = window_support_level else {
@@ -1421,6 +1427,126 @@ mod tests {
     use ironrdp_pdu::input::mouse::PointerFlags;
     use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerAttribute, PointerUpdateData};
     use ironrdp_rdpei::pdu::{PenEventPdu, RdpInputProtocolVersion, RdpeiPdu, ScReadyPdu, TouchEventPdu};
+
+    #[test]
+    fn legacy_bitmap_reports_precise_damage_with_the_public_bounds_and_exact_rgb() {
+        use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+        use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+
+        let patches = [
+            (
+                InclusiveRectangle {
+                    left: 2,
+                    top: 4,
+                    right: 5,
+                    bottom: 7,
+                },
+                [19, 23, 29],
+            ),
+            (
+                InclusiveRectangle {
+                    left: 20,
+                    top: 24,
+                    right: 23,
+                    bottom: 27,
+                },
+                [31, 37, 41],
+            ),
+            (
+                InclusiveRectangle {
+                    left: 40,
+                    top: 48,
+                    right: 43,
+                    bottom: 51,
+                },
+                [43, 47, 53],
+            ),
+        ];
+        let raw = patches
+            .iter()
+            .map(|(_, [r, g, b])| [*b, *g, *r].repeat(16))
+            .collect::<Vec<_>>();
+        let damage = patches.iter().map(|(rect, _)| rect.clone()).collect::<Vec<_>>();
+        let bounds = damage.iter().fold(damage[0].clone(), |bounds, next| bounds.union(next));
+        let data = encode_vec(&BitmapUpdateData {
+            rectangles: damage
+                .iter()
+                .zip(&raw)
+                .map(|(rectangle, bytes)| BitmapData {
+                    rectangle: rectangle.clone(),
+                    width: 4,
+                    height: 4,
+                    bits_per_pixel: 24,
+                    compression_flags: Compression::empty(),
+                    compressed_data_header: None,
+                    bitmap_data: bytes,
+                })
+                .collect(),
+        })
+        .unwrap();
+        let pdu = encode_vec(&FastPathUpdatePdu {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Bitmap,
+            compression_flags: None,
+            compression_type: None,
+            data: &data,
+        })
+        .unwrap();
+        let mut bytes = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), pdu.len())).unwrap();
+        bytes.extend(pdu);
+
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+            standard_security: None,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let unchanged = image.data().to_vec();
+        let outputs = stage.process(&mut image, Action::FastPath, &bytes, None).unwrap();
+        assert!(matches!(
+            outputs.as_slice(),
+            [ActiveStageOutput::ResponseFrame(_), ActiveStageOutput::GraphicsUpdate(output)] if *output == bounds
+        ));
+        assert_eq!(stage.take_damage_regions(), damage);
+        assert!(stage.take_damage_regions().is_empty());
+
+        let mut slow_image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+        let (updates, orders) = process_slow_path_graphics_with_desktop_base(
+            &mut stage.fast_path_processor,
+            &mut slow_image,
+            None,
+            &data,
+            &mut |_| Ok(None),
+        )
+        .unwrap();
+        let [update] = updates.as_slice() else {
+            panic!("one slow-path bitmap notification");
+        };
+        assert!(matches!(&update.kind, UpdateKind::Region(region) if *region == bounds));
+        assert_eq!(update.bitmap_damage.as_deref(), Some(damage.as_slice()));
+        assert!(orders.is_none());
+        assert_eq!(image.data(), slow_image.data());
+
+        for (index, actual) in image.data().chunks_exact(4).enumerate() {
+            let x = (index % 64) as u16;
+            let y = (index / 64) as u16;
+            let expected = patches
+                .iter()
+                .find(|(rect, _)| (rect.left..=rect.right).contains(&x) && (rect.top..=rect.bottom).contains(&y));
+            if let Some((_, rgb)) = expected {
+                assert_eq!(actual, [rgb[0], rgb[1], rgb[2], 255]);
+            } else {
+                assert_eq!(actual, &unchanged[index * 4..index * 4 + 4]);
+            }
+        }
+    }
 
     #[test]
     fn full_redraw_prefers_suppress_output_toggle_when_supported() {
