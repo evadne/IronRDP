@@ -1,8 +1,6 @@
 use core::cmp;
-use std::io::{Read as _, Write as _};
-
-use byteorder::ReadBytesExt as _;
 use ironrdp_core::WriteCursor;
+use std::io;
 
 /// Maximum possible segment size is 47 (run_length = 2, raw_bytes_count = 15), which is treated as
 /// special mode segment, which repeats last decoded byte in scanline 32 + raw_bytes_count times
@@ -10,8 +8,8 @@ const MAX_DECODED_SEGMENT_SIZE: usize = 47;
 
 #[derive(Debug)]
 pub enum RleDecodeError {
-    ReadCompressedData(std::io::Error),
-    WriteDecompressedData(std::io::Error),
+    ReadCompressedData(io::Error),
+    WriteDecompressedData(io::Error),
     InvalidSegmentHeader,
     SegmentDoNotFitScanline,
 }
@@ -19,8 +17,12 @@ pub enum RleDecodeError {
 impl core::fmt::Display for RleDecodeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            RleDecodeError::ReadCompressedData(_error) => write!(f, "failed to read RLE-compressed data"),
-            RleDecodeError::WriteDecompressedData(_error) => write!(f, "failed to write decompressed data"),
+            RleDecodeError::ReadCompressedData(_error) => {
+                write!(f, "failed to read RLE-compressed data")
+            }
+            RleDecodeError::WriteDecompressedData(_error) => {
+                write!(f, "failed to write decompressed data")
+            }
             RleDecodeError::InvalidSegmentHeader => write!(f, "invalid RLE segment header"),
             RleDecodeError::SegmentDoNotFitScanline => {
                 write!(f, "decoded scanline segments length exceeds scanline length")
@@ -57,124 +59,76 @@ impl core::fmt::Display for RleEncodeError {
 
 impl core::error::Error for RleEncodeError {}
 
-/// RLE-encoded color plane decoder implementation for RDP6 bitmap stream
-#[derive(Debug)]
-struct RlePlaneDecoder {
-    /// RDP6 performs per-scanline encoding, therefore segment decoder require state reset
-    /// for when each scanline is started (e.g. resetting last decoded byte value to 0)
-    last_decoded_byte: u8,
-
-    width: usize,
-    height: usize,
-
-    decoded_data: [u8; MAX_DECODED_SEGMENT_SIZE],
-    decoded_data_len: usize,
-}
-
-impl RlePlaneDecoder {
-    fn new(width: usize, height: usize) -> Self {
-        Self {
-            last_decoded_byte: 0,
-            width,
-            height,
-            decoded_data: [0; MAX_DECODED_SEGMENT_SIZE],
-            decoded_data_len: 0,
-        }
-    }
-
-    fn decompress_next_segment(&mut self, mut src: &[u8]) -> Result<usize, RleDecodeError> {
-        let control_byte = src.read_u8().map_err(RleDecodeError::ReadCompressedData)?;
-
-        if control_byte == 0 {
+/// Decodes one scanline directly into the destination.
+///
+/// For delta rows, the destination is reconstructed against the previous scanline.
+///
+/// [MS-RDPEGDI §3.1.9.2.3][spec], "Decoding Run-Length Sequences".
+///
+/// [spec]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegdi/46a9972c-0cdd-4673-add4-87f89b837742
+fn decode_scanline<const DELTA: bool>(
+    source: &[u8],
+    output: &mut [u8],
+    previous_line: &[u8],
+) -> Result<usize, RleDecodeError> {
+    let mut input = source;
+    let mut column = 0;
+    let mut last = 0;
+    while column < output.len() {
+        let (&control, rest) = input.split_first().ok_or_else(unexpected_end)?;
+        if control == 0 {
             return Err(RleDecodeError::InvalidSegmentHeader);
         }
-
-        let rle_bytes_field = control_byte & 0x0F;
-        let raw_bytes_field = (control_byte >> 4) & 0x0F;
-
-        let (run_length, raw_bytes_count) = match rle_bytes_field {
-            1 => (16 + usize::from(raw_bytes_field), 0),
-            2 => (32 + usize::from(raw_bytes_field), 0),
-            rle_control => (usize::from(rle_control), usize::from(raw_bytes_field)),
+        let high = usize::from(control >> 4);
+        let (literal_count, run_count) = match control & 0x0f {
+            1 => (0, 16 + high),
+            2 => (0, 32 + high),
+            run => (high, usize::from(run)),
         };
-
-        self.decoded_data_len = raw_bytes_count + run_length;
-
-        src.read_exact(&mut self.decoded_data[..raw_bytes_count])
-            .map_err(RleDecodeError::ReadCompressedData)?;
-
-        if raw_bytes_count > 0 {
-            // save last decoded byte for the next segments decoding
-            self.last_decoded_byte = self.decoded_data[raw_bytes_count - 1];
+        let (literals, remaining) = rest.split_at_checked(literal_count).ok_or_else(unexpected_end)?;
+        input = remaining;
+        if let Some(value) = literals.last() {
+            last = *value;
         }
-
-        self.decoded_data[raw_bytes_count..self.decoded_data_len].fill(self.last_decoded_byte);
-
-        Ok(raw_bytes_count + 1)
-    }
-
-    /// Decodes single RLE-encoded scanline, without performing delta transformation
-    fn decode_scanline(&mut self, src: &[u8], mut dst: &mut [u8]) -> Result<usize, RleDecodeError> {
-        let mut decoded_columns = 0;
-        let mut read_bytes = 0;
-
-        self.last_decoded_byte = 0;
-
-        while decoded_columns < self.width {
-            read_bytes += self.decompress_next_segment(&src[read_bytes..])?;
-
-            if decoded_columns + self.decoded_data_len > self.width {
-                return Err(RleDecodeError::SegmentDoNotFitScanline);
+        let end = column + literal_count + run_count;
+        let reconstructed = output
+            .get_mut(column..end)
+            .ok_or(RleDecodeError::SegmentDoNotFitScanline)?;
+        let (first, repeated) = reconstructed.split_at_mut(literal_count);
+        if DELTA {
+            let prior = &previous_line[column..end];
+            let (previous_first, previous_repeated) = prior.split_at(literal_count);
+            for ((out, above), delta) in first.iter_mut().zip(previous_first).zip(literals) {
+                *out = above.wrapping_add(expand_delta(*delta));
             }
-
-            dst.write_all(&self.decoded_data[..self.decoded_data_len])
-                .map_err(RleDecodeError::WriteDecompressedData)?;
-
-            decoded_columns += self.decoded_data_len;
+            if last == 0 {
+                repeated.copy_from_slice(previous_repeated);
+            } else {
+                let delta = expand_delta(last);
+                for (out, above) in repeated.iter_mut().zip(previous_repeated) {
+                    *out = above.wrapping_add(delta);
+                }
+            }
+        } else {
+            first.copy_from_slice(literals);
+            repeated.fill(last);
         }
-
-        Ok(read_bytes)
+        column = end;
     }
+    Ok(source.len() - input.len())
+}
 
-    /// Performs delta transformation as described in 3.1.9.2.3 of [MS-RDPEGDI]
-    fn resolve_scanline_delta(prev_line: &[u8], current_scanline: &mut [u8]) {
-        assert!(prev_line.len() == current_scanline.len());
+fn unexpected_end() -> RleDecodeError {
+    RleDecodeError::ReadCompressedData(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "failed to fill whole buffer",
+    ))
+}
 
-        current_scanline
-            .iter_mut()
-            .zip(prev_line.iter())
-            .for_each(|(dst, src)| {
-                let delta = *dst;
-                let value_above = *src;
-
-                let transformed_delta = if delta % 2 == 1 {
-                    255u8.wrapping_sub((delta.wrapping_sub(1)) >> 1)
-                } else {
-                    delta >> 1
-                };
-
-                *dst = value_above.wrapping_add(transformed_delta);
-            });
-    }
-
-    fn decode(mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, RleDecodeError> {
-        let mut read_bytes = 0;
-
-        read_bytes += self.decode_scanline(src, dst)?;
-
-        let (mut prev_scanline, mut dst) = dst.split_at_mut(self.width);
-
-        for _ in 1..self.height {
-            let current_scanline = &mut dst[..self.width];
-
-            read_bytes += self.decode_scanline(&src[read_bytes..], current_scanline)?;
-            Self::resolve_scanline_delta(prev_scanline, current_scanline);
-
-            (prev_scanline, dst) = dst.split_at_mut(self.width);
-        }
-
-        Ok(read_bytes)
-    }
+#[inline]
+fn expand_delta(value: u8) -> u8 {
+    // The low bit selects the complement of the seven-bit magnitude.
+    (value >> 1) ^ 0u8.wrapping_sub(value & 1)
 }
 
 /// Performs decompression of 8bpp color plane into slice.
@@ -188,7 +142,27 @@ pub(crate) fn decompress_8bpp_plane(
     width: usize,
     height: usize,
 ) -> Result<usize, RleDecodeError> {
-    RlePlaneDecoder::new(width, height).decode(src, dst)
+    if width == 0 {
+        return Ok(0);
+    }
+    let dst = width
+        .checked_mul(height.max(1))
+        .and_then(|count| dst.get_mut(..count))
+        .ok_or_else(|| {
+            RleDecodeError::WriteDecompressedData(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ))
+        })?;
+    let mut rows = dst.chunks_exact_mut(width);
+    let first = rows.next().expect("first scan-line checked above");
+    let mut offset = decode_scanline::<false>(src, first, &[])?;
+    let mut previous = first;
+    for row in rows {
+        offset += decode_scanline::<true>(&src[offset..], row, previous)?;
+        previous = row;
+    }
+    Ok(offset)
 }
 
 /// Returns the minimum number of bytes an RLE-compressed 8bpp color plane takes.
@@ -636,17 +610,10 @@ mod tests {
         let height = 2usize;
 
         let mut actual = Vec::new();
-        expect![[r#"
-            Err(
-                ReadCompressedData(
-                    Error {
-                        kind: UnexpectedEof,
-                        message: "failed to fill whole buffer",
-                    },
-                ),
-            )
-        "#]]
-        .assert_debug_eq(&decompress(&src, &mut actual, width, height));
+        assert!(matches!(
+            decompress(&src, &mut actual, width, height),
+            Err(RleDecodeError::ReadCompressedData(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[test]
@@ -657,17 +624,10 @@ mod tests {
         let height = 2usize;
 
         let mut actual = Vec::new();
-        expect![[r#"
-            Err(
-                ReadCompressedData(
-                    Error {
-                        kind: UnexpectedEof,
-                        message: "failed to fill whole buffer",
-                    },
-                ),
-            )
-        "#]]
-        .assert_debug_eq(&decompress(&src, &mut actual, width, height));
+        assert!(matches!(
+            decompress(&src, &mut actual, width, height),
+            Err(RleDecodeError::ReadCompressedData(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
     }
 
     #[test]
@@ -715,17 +675,10 @@ mod tests {
 
         let mut actual = vec![0u8; 7];
 
-        expect![[r#"
-            Err(
-                WriteDecompressedData(
-                    Error {
-                        kind: WriteZero,
-                        message: "failed to write whole buffer",
-                    },
-                ),
-            )
-        "#]]
-        .assert_debug_eq(&decompress_8bpp_plane(&src, &mut actual, width, height));
+        assert!(matches!(
+            decompress_8bpp_plane(&src, &mut actual, width, height),
+            Err(RleDecodeError::WriteDecompressedData(error)) if error.kind() == io::ErrorKind::WriteZero
+        ));
 
         // Check same failure mode, but on non-first line
     }

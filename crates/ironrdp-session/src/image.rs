@@ -982,18 +982,30 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
-        rgba32.enumerate().for_each(|(row_idx, row)| {
-            row.chunks_exact(SRC_COLOR_DEPTH)
-                .enumerate()
-                .for_each(|(col_idx, src_pixel)| {
-                    let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
+        if matches!(self.pixel_format, PixelFormat::BgrA32 | PixelFormat::BgrX32) {
+            for (row_idx, row) in rgba32.enumerate() {
+                let start = ((top + row_idx) * image_width + left) * DST_COLOR_DEPTH;
+                let source = row.as_chunks::<SRC_COLOR_DEPTH>().0;
+                let end = start + source.len() * DST_COLOR_DEPTH;
+                let destination = self.data[start..end].as_chunks_mut::<DST_COLOR_DEPTH>().0;
+                for (output, &[r, g, b, a]) in destination.iter_mut().zip(source) {
+                    *output = [b, g, r, a];
+                }
+            }
+        } else {
+            rgba32.enumerate().for_each(|(row_idx, row)| {
+                row.chunks_exact(SRC_COLOR_DEPTH)
+                    .enumerate()
+                    .for_each(|(col_idx, src_pixel)| {
+                        let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
 
-                    self.data[dst_idx + ri] = src_pixel[0];
-                    self.data[dst_idx + gi] = src_pixel[1];
-                    self.data[dst_idx + bi] = src_pixel[2];
-                    self.data[dst_idx + ai] = src_pixel[3];
-                })
-        });
+                        self.data[dst_idx + ri] = src_pixel[0];
+                        self.data[dst_idx + gi] = src_pixel[1];
+                        self.data[dst_idx + bi] = src_pixel[2];
+                        self.data[dst_idx + ai] = src_pixel[3];
+                    })
+            });
+        }
 
         let update_rectangle = self.pointer_rendering_end(pointer_rendering_state)?;
 
