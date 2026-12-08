@@ -20,6 +20,43 @@
 
 use core::fmt;
 
+/// Optional backend for opaque bitmap rectangles on a single, unscaled
+/// desktop surface. The ordinary compositor still owns protocol state.
+pub trait PackedDesktop: Send {
+    /// Start working from the ordinary, tightly packed RGBA surface.
+    /// A clean decline leaves the existing software route in charge.
+    fn begin(&mut self, width: u16, height: u16, rgba: &[u8]) -> DecoderResult<bool>;
+
+    /// Paint one complete RDP6 bitmap stream. A clean decline leaves the
+    /// working surface unchanged, so the caller can hand back and decode it.
+    fn paint_planar(
+        &mut self,
+        destination: &ironrdp_pdu::geometry::ExclusiveRectangle,
+        stream: &[u8],
+    ) -> DecoderResult<bool>;
+
+    /// Paint a tightly packed BGRX bitmap. The wire's X bytes are ignored.
+    fn paint_bgrx(
+        &mut self,
+        _destination: &ironrdp_pdu::geometry::ExclusiveRectangle,
+        _pixels: &[u8],
+    ) -> DecoderResult<bool> {
+        Ok(false)
+    }
+
+    /// Commit the graphics frame. A missing snapshot signals output pressure.
+    fn complete(&mut self) -> DecoderResult<Option<Box<dyn core::any::Any + Send>>>;
+
+    /// Read working pixels, including any uncommitted paint, in RGBA order.
+    fn working_rgba(&mut self) -> DecoderResult<Vec<u8>>;
+
+    /// Take the last completed display base independently of working pixels.
+    fn take_committed_rgba(&mut self) -> DecoderResult<Option<(u16, u16, Vec<u8>)>>;
+
+    /// Discard both working pixels and the completed base, including on reset.
+    fn reset(&mut self);
+}
+
 // ============================================================================
 // Decoded Frame
 // ============================================================================

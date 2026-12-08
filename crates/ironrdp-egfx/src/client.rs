@@ -439,12 +439,58 @@ enum ClientState {
 // Graphics Pipeline Client
 // ============================================================================
 
+/// The wire codecs painted into a native snapshot at this frame boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePictureCodec {
+    Avc420,
+    Planar,
+    Uncompressed,
+    PlanarAndUncompressed,
+}
+
+impl NativePictureCodec {
+    fn packed(codec: Codec1Type) -> Option<Self> {
+        match codec {
+            Codec1Type::Planar => Some(Self::Planar),
+            Codec1Type::Uncompressed => Some(Self::Uncompressed),
+            _ => None,
+        }
+    }
+}
+
 /// A snapshot and the wire frame that completed it, if its delimiters agreed.
 pub struct CompletedNativePicture {
     /// The matching `StartFrame` and `EndFrame` identifier.
     pub frame_id: Option<u32>,
+    /// The native writes that produced this frame.
+    pub codec: NativePictureCodec,
     /// The decoder's retained, complete native buffer.
     pub buffer: Box<dyn core::any::Any + Send>,
+}
+
+#[derive(Default)]
+struct NativePacked {
+    backend: Option<Box<dyn crate::decode::PackedDesktop>>,
+    owner: Option<u16>,
+    painted: Option<NativePictureCodec>,
+    declined_this_frame: bool,
+    /// The surface last known to account for the whole desktop.
+    anchor: Option<u16>,
+    /// The existing native AVC path remains authoritative after it has run.
+    avc_committed: bool,
+}
+
+impl NativePacked {
+    fn reset(&mut self) {
+        self.owner = None;
+        self.painted = None;
+        self.declined_this_frame = false;
+        self.anchor = None;
+        self.avc_committed = false;
+        if let Some(backend) = self.backend.as_mut() {
+            backend.reset();
+        }
+    }
 }
 
 /// Client for the Graphics Pipeline Virtual Channel (EGFX)
@@ -487,6 +533,7 @@ pub struct GraphicsPipelineClient {
     native_owner: Option<u16>,
     native_dirty: bool,
     ready_native: Option<CompletedNativePicture>,
+    native_packed: NativePacked,
     pending_output_reset: Option<(u16, u16)>,
 
     persistent_cache: Option<Box<dyn PersistentCacheStore>>,
@@ -528,11 +575,19 @@ impl GraphicsPipelineClient {
             native_owner: None,
             native_dirty: false,
             ready_native: None,
+            native_packed: NativePacked::default(),
             pending_output_reset: None,
             persistent_cache: None,
             cache_import_attempted: false,
             offered_cache_keys: None,
         }
+    }
+
+    /// Enable a packed native output for eligible Planar and raw bitmap commands.
+    #[must_use]
+    pub fn with_packed_desktop(mut self, backend: Box<dyn crate::decode::PackedDesktop>) -> Self {
+        self.native_packed.backend = Some(backend);
+        self
     }
 
     /// Keep the bitmap cache across sessions in `store` ([MS-RDPEGFX] [3.3.1.5]).
@@ -611,6 +666,10 @@ impl GraphicsPipelineClient {
         self.cache_import_attempted = false;
         self.offered_cache_keys = None;
         self.compositor.reset_protocol();
+        self.native_owner = None;
+        self.native_dirty = false;
+        self.ready_native = None;
+        self.native_packed.reset();
         // A full channel reset restarts codec contexts, unlike the output-only ResetGraphics PDU.
         self.clearcodec_decoder = None;
         self.planar_decoder = BitmapStreamDecoder::default();
@@ -709,17 +768,36 @@ impl GraphicsPipelineClient {
     /// contains the pending regions, which remain hidden until EndFrame.
     pub fn take_native_desktop_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
         self.materialise_native()?;
+        self.materialise_packed()?;
+        self.native_packed.anchor = None;
         self.take_completed_native_base()
     }
 
     pub fn take_ordinary_graphics_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
-        if !self.compositor.has_ready_desktop_damage() || self.native_owner.is_some() {
+        if !self.compositor.has_ready_desktop_damage()
+            || self.native_owner.is_some()
+            || self.native_packed.owner.is_some()
+        {
             return Ok(None);
         }
         self.take_completed_native_base()
     }
 
     fn take_completed_native_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
+        if let Some(backend) = self.native_packed.backend.as_mut() {
+            if let Some((width, height, rgba)) = backend
+                .take_committed_rgba()
+                .map_err(|error| pdu_other_err!("completed packed desktop", source: error))?
+            {
+                let area = ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                return Ok(Some((area, rgba)));
+            }
+        }
         let Some(decoder) = self.h264_decoder.as_mut() else {
             return Ok(None);
         };
@@ -747,6 +825,138 @@ impl GraphicsPipelineClient {
         self.ready_native = None;
         Ok(())
     }
+
+    fn materialise_packed(&mut self) -> PduResult<()> {
+        let Some(surface) = self.native_packed.owner.take() else {
+            return Ok(());
+        };
+        let (width, height, _) = self
+            .compositor
+            .single_opaque_output(surface)
+            .ok_or_else(|| pdu_other_err!("missing packed desktop surface"))?;
+        let backend = self
+            .native_packed
+            .backend
+            .as_mut()
+            .expect("packed desktop has an owner");
+        let rgba = backend
+            .working_rgba()
+            .map_err(|error| pdu_other_err!("working packed desktop", source: error))?;
+        let area = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        self.compositor.restore_surface_bitmap(surface, &area, &rgba);
+        self.native_packed.painted = None;
+        self.native_packed.declined_this_frame = true;
+        Ok(())
+    }
+
+    fn try_packed_desktop(
+        &mut self,
+        pdu: &crate::pdu::WireToSurface1Pdu,
+        codec: NativePictureCodec,
+    ) -> PduResult<bool> {
+        let surface = pdu.surface_id;
+        let rect = &pdu.destination_rectangle;
+        let packed = &mut self.native_packed;
+        let Some(backend) = packed.backend.as_mut() else {
+            return Ok(false);
+        };
+        let Some((width, height, rgba)) = self.compositor.single_opaque_output(surface) else {
+            return Ok(false);
+        };
+        let eligible = self.current_frame_id.is_some()
+            && !packed.avc_committed
+            && !packed.declined_this_frame
+            && self.native_owner.is_none()
+            && pdu.pixel_format == PixelFormat::XRgb
+            && self
+                .surfaces
+                .get(&surface)
+                .is_some_and(|s| s.pixel_format == PixelFormat::XRgb)
+            && rect.left < rect.right
+            && rect.top < rect.bottom
+            && rect.right <= width
+            && rect.bottom <= height;
+        if !eligible {
+            return Ok(false);
+        }
+        if packed.owner.is_none() {
+            let anchored = packed.anchor == Some(surface) || self.compositor.full_output_damage() == Some(surface);
+            if !anchored
+                || self.compositor.has_ready_desktop_damage()
+                || !self.compositor.can_queue_native_handback()
+                || !backend
+                    .begin(width, height, rgba)
+                    .map_err(|error| pdu_other_err!("begin packed desktop", source: error))?
+            {
+                packed.declined_this_frame = true;
+                return Ok(false);
+            }
+        }
+        let applied = match codec {
+            NativePictureCodec::Planar => backend.paint_planar(rect, &pdu.bitmap_data),
+            NativePictureCodec::Uncompressed => {
+                let bytes = usize::from(rect.right - rect.left) * usize::from(rect.bottom - rect.top) * 4;
+                if pdu.bitmap_data.len() == bytes {
+                    backend.paint_bgrx(rect, &pdu.bitmap_data)
+                } else {
+                    Ok(false)
+                }
+            }
+            _ => unreachable!("packed admission accepts only single packed codecs"),
+        };
+        if !applied.map_err(|error| pdu_other_err!("apply packed desktop", source: error))? {
+            packed.declined_this_frame = true;
+            return Ok(false);
+        }
+        packed.owner = Some(surface);
+        packed.anchor = Some(surface);
+        packed.painted = Some(match packed.painted {
+            Some(previous) if previous != codec => NativePictureCodec::PlanarAndUncompressed,
+            _ => codec,
+        });
+        self.compositor.mark_packed_damage(surface, rect);
+        Ok(true)
+    }
+
+    fn complete_packed(&mut self, surface: u16, frame_id: Option<u32>) -> PduResult<()> {
+        self.compositor.discard_native_surface_damage();
+        let Some(codec) = self.native_packed.painted.take() else {
+            return Ok(());
+        };
+        let backend = self
+            .native_packed
+            .backend
+            .as_mut()
+            .expect("packed desktop has an owner");
+        self.ready_native = match backend
+            .complete()
+            .map_err(|error| pdu_other_err!("commit packed desktop", source: error))?
+        {
+            Some(buffer) => Some(CompletedNativePicture {
+                frame_id,
+                codec,
+                buffer,
+            }),
+            None => {
+                let rgba = backend
+                    .working_rgba()
+                    .map_err(|error| pdu_other_err!("packed pressure handback", source: error))?;
+                if !self.compositor.commit_native_fallback(surface, rgba) {
+                    return Err(pdu_other_err!("packed handback exceeds the desktop output budget"));
+                }
+                backend.reset();
+                self.native_packed.owner = None;
+                None
+            }
+        };
+        Ok(())
+    }
+
     // ========================================================================
 
     fn process_messages(&mut self, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
@@ -791,9 +1001,32 @@ impl GraphicsPipelineClient {
             self.native_owner = None;
             self.native_dirty = false;
             self.ready_native = None;
+            self.native_packed.reset();
         } else if self.native_owner.is_some() && !native_compatible {
             self.materialise_native()?;
         }
+        let packed_compatible = match &pdu {
+            GfxPdu::StartFrame(_) | GfxPdu::EndFrame(_) | GfxPdu::EvictCacheEntry(_) => true,
+            GfxPdu::WireToSurface1(wire) => {
+                NativePictureCodec::packed(wire.codec_id).is_some() && self.native_packed.owner == Some(wire.surface_id)
+            }
+            _ => false,
+        };
+        if !packed_compatible {
+            self.materialise_packed()?;
+        }
+        if matches!(
+            pdu,
+            GfxPdu::CreateSurface(_)
+                | GfxPdu::DeleteSurface(_)
+                | GfxPdu::MapSurfaceToOutput(_)
+                | GfxPdu::MapSurfaceToScaledOutput(_)
+                | GfxPdu::MapSurfaceToWindow(_)
+                | GfxPdu::MapSurfaceToScaledWindow(_)
+        ) {
+            self.native_packed.anchor = None;
+        }
+
         match pdu {
             GfxPdu::CapabilitiesConfirm(confirm) => {
                 self.handle_capabilities_confirm(confirm.0)?;
@@ -1182,6 +1415,13 @@ impl GraphicsPipelineClient {
                 surface_height = surface.height,
                 "WireToSurface1 destination rectangle exceeds surface bounds"
             );
+        }
+
+        if let Some(codec) = NativePictureCodec::packed(pdu.codec_id) {
+            if self.try_packed_desktop(&pdu, codec)? {
+                return Ok(());
+            }
+            self.materialise_packed()?;
         }
 
         let result = match pdu.codec_id {
@@ -2095,8 +2335,11 @@ impl GraphicsPipelineClient {
         let matched_frame_id = (self.native_frame_start.take() == Some(frame_id)).then_some(frame_id);
 
         self.progressive_decoder.end_frame();
+        self.native_packed.declined_this_frame = false;
 
-        if let Some(surface) = self.native_owner {
+        if let Some(surface) = self.native_packed.owner {
+            self.complete_packed(surface, matched_frame_id)?;
+        } else if let Some(surface) = self.native_owner {
             self.compositor.discard_native_surface_damage();
             if self.native_dirty {
                 self.ready_native = None;
@@ -2108,7 +2351,15 @@ impl GraphicsPipelineClient {
                     .native_snapshot()
                     .map_err(|error| pdu_other_err!("native snapshot", source: error))?
                 {
-                    Some(buffer) => self.ready_native = Some(CompletedNativePicture { frame_id: matched_frame_id, buffer }),
+                    Some(buffer) => {
+                        self.native_packed.reset();
+                        self.native_packed.avc_committed = true;
+                        self.ready_native = Some(CompletedNativePicture {
+                            frame_id: matched_frame_id,
+                            codec: NativePictureCodec::Avc420,
+                            buffer,
+                        });
+                    }
                     None => {
                         // Frame is complete, so the entire native surface can become the next
                         // ordinary desktop. No consumer sees an old buffer re-used or reordered.
@@ -2126,8 +2377,18 @@ impl GraphicsPipelineClient {
                 self.native_dirty = false;
             }
         } else {
-            self.ready_native = None;
+            let anchor = if self.compositor.has_ready_desktop_damage() {
+                None
+            } else {
+                self.compositor.full_output_damage()
+            };
             self.compositor.end_frame();
+            if self.compositor.has_ready_full_output() {
+                self.native_packed.anchor = anchor.or(self.native_packed.anchor);
+            }
+            if self.compositor.has_ready_desktop_damage() {
+                self.ready_native = None;
+            }
         }
 
         self.handler.on_frame_complete(frame_id);
@@ -2198,6 +2459,9 @@ impl DvcProcessor for GraphicsPipelineClient {
         self.native_owner = None;
         self.native_dirty = false;
         self.ready_native = None;
+        // The caller may still install the last completed packed desktop.
+        self.native_packed.owner = None;
+        self.native_packed.painted = None;
         self.save_persistent_cache();
         self.state = ClientState::Closed;
         self.handler.on_close();
@@ -2353,6 +2617,8 @@ fn copy_frame_region(frame_data: &[u8], frame_width: u32, region: &ExclusiveRect
 /// Integration tests exercising the public DVC API are in ironrdp-testsuite-core/tests/egfx/client.rs.
 #[cfg(test)]
 mod tests {
+    #[path = "planar_tests.rs"]
+    mod planar_tests;
     use std::sync::{Arc, Mutex};
 
     use super::*;

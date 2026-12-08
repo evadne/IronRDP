@@ -239,28 +239,55 @@ impl Compositor {
     pub(crate) fn single_opaque_4k_output(&self, id: u16) -> bool {
         self.output_width == crate::decode::NATIVE_AVC420_WIDTH
             && self.output_height == crate::decode::NATIVE_AVC420_HEIGHT
-            && self.surfaces.len() == 1
-            && self.surfaces.get(&id).is_some_and(|surface| {
-                surface.width == crate::decode::NATIVE_AVC420_WIDTH
-                    && surface.height == crate::decode::NATIVE_AVC420_HEIGHT
-                    && !surface.has_alpha
-                    && surface.window.is_none()
-                    && surface.mapping.is_some_and(|mapping| {
-                        mapping.origin == (0, 0)
-                            && mapping.target_width == u32::from(crate::decode::NATIVE_AVC420_WIDTH)
-                            && mapping.target_height == u32::from(crate::decode::NATIVE_AVC420_HEIGHT)
-                    })
-            })
+            && self.single_opaque_output(id).is_some()
+    }
+
+    /// The sole full-size, unscaled mapped desktop and its software pixels.
+    pub(crate) fn single_opaque_output(&self, id: u16) -> Option<(u16, u16, &[u8])> {
+        if self.surfaces.len() != 1 {
+            return None;
+        }
+        let surface = self.surfaces.get(&id)?;
+        let mapping = surface.mapping?;
+        let matches = surface.width == self.output_width
+            && surface.height == self.output_height
+            && !surface.has_alpha
+            && surface.window.is_none()
+            && mapping.origin == (0, 0)
+            && mapping.target_width == u32::from(surface.width)
+            && mapping.target_height == u32::from(surface.height);
+        matches.then_some((surface.width, surface.height, &surface.data))
+    }
+
+    /// A complete source in the current frame will replace the whole output
+    /// at EndFrame, even if a prior desktop draw used another source.
+    pub(crate) fn full_output_damage(&self) -> Option<u16> {
+        self.frame.iter().find_map(|damage| {
+            let (width, height, _) = self.single_opaque_output(damage.surface_id)?;
+            let whole = damage.rect.left == 0
+                && damage.rect.top == 0
+                && damage.rect.right == width
+                && damage.rect.bottom == height;
+            whole.then_some(damage.surface_id)
+        })
+    }
+
+    pub(crate) fn mark_packed_damage(&mut self, surface: u16, rect: &ExclusiveRectangle) {
+        self.record_dirty(
+            surface,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
     }
 
     /// Reserve room for the whole ordinary output before allowing a native owner. Commands
     /// that can allocate more retained state hand back first. EndFrame releases the native
     /// damage records before charging the output.
     pub(crate) fn can_queue_native_handback(&self) -> bool {
-        let bytes = usize::from(crate::decode::NATIVE_AVC420_WIDTH)
-            * usize::from(crate::decode::NATIVE_AVC420_HEIGHT)
-            * BYTES_PER_PIXEL;
-        self.allocated_bytes <= MAX_COMPOSITOR_BYTES - bytes
+        pixel_data_len(self.output_width, self.output_height)
+            .is_some_and(|bytes| self.allocated_bytes.saturating_add(bytes) <= MAX_COMPOSITOR_BYTES)
     }
 
     pub(crate) fn record_native_damage(&mut self, surface: u16, part: &crate::decode::NativePaint) {
@@ -277,7 +304,7 @@ impl Compositor {
     /// Commit one fully realised native frame to the ordinary surface and
     /// move the readback into the output queue without taking another copy.
     pub(crate) fn commit_native_fallback(&mut self, surface: u16, rgba: Vec<u8>) -> bool {
-        if !self.single_opaque_4k_output(surface) {
+        if self.single_opaque_output(surface).is_none() {
             return false;
         }
         let region = ExclusiveRectangle {
@@ -293,6 +320,15 @@ impl Compositor {
         self.restore_surface_bitmap(surface, &region, &rgba);
         self.ready.push(OutputUpdate { region, data: rgba });
         true
+    }
+
+    pub(crate) fn has_ready_full_output(&self) -> bool {
+        self.ready.iter().any(|update| {
+            update.region.left == 0
+                && update.region.top == 0
+                && update.region.right == self.output_width
+                && update.region.bottom == self.output_height
+        })
     }
 
     pub(crate) fn has_ready_desktop_damage(&self) -> bool {
@@ -1267,19 +1303,21 @@ mod tests {
         }
     }
 
-    /// A translucent bitmap on a window-mapped surface drains one window update
-    /// with alpha forced to 0xFF.
-    // oracle: spec MS-RDPEGFX §3.3.5.1 (a non-Alpha codec's alpha is ignored for a window-mapped surface)
     #[test]
     fn native_admission_keeps_room_for_one_ordinary_output() {
         let mut compositor = Compositor::default();
-        let bytes = pixel_data_len(crate::decode::NATIVE_AVC420_WIDTH, crate::decode::NATIVE_AVC420_HEIGHT).unwrap();
+        let (width, height) = (crate::decode::NATIVE_AVC420_WIDTH, crate::decode::NATIVE_AVC420_HEIGHT);
+        compositor.reset(u32::from(width), u32::from(height));
+        let bytes = pixel_data_len(width, height).unwrap();
         assert!(compositor.charge(MAX_COMPOSITOR_BYTES - bytes));
         assert!(compositor.can_queue_native_handback());
         assert!(compositor.charge(1));
         assert!(!compositor.can_queue_native_handback());
     }
 
+    /// A translucent bitmap on a window-mapped surface drains one window update
+    /// with alpha forced to 0xFF.
+    // oracle: spec MS-RDPEGFX §3.3.5.1 (a non-Alpha codec's alpha is ignored for a window-mapped surface)
     #[test]
     fn window_updates_are_opaque() {
         let mut c = Compositor::default();
