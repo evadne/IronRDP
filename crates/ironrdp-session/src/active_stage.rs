@@ -271,6 +271,61 @@ impl ActiveStage {
         received_at: Option<MonotonicInstant>,
         mut prepare: impl FnMut(&mut DrdynvcClient, &mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.process_desktop_writes(
+            image,
+            action,
+            frame,
+            received_at,
+            fast_path::BitmapDelivery::Damage,
+            |channel, image, _| {
+                let region = match channel {
+                    Some(channel) => prepare(channel, image)?,
+                    None => None,
+                };
+                Ok(fast_path::ClassicDesktopDisposition::Rasterise(region))
+            },
+        )
+    }
+
+    /// Offer each classic bitmap batch in wire order before allocating raster output.
+    /// The receiver must admit the entire batch or restore the ordinary desktop before returning `Rasterise`.
+    /// Other visual channels and consumers of the ordinary image require the same ownership coordination.
+    /// A callback error ends processing; retrying the input would advance protocol state twice.
+    pub fn process_with_classic_writes(
+        &mut self,
+        image: &mut DecodedImage,
+        action: Action,
+        frame: &[u8],
+        received_at: Option<MonotonicInstant>,
+        prepare: impl FnMut(
+            Option<&mut DrdynvcClient>,
+            &mut DecodedImage,
+            fast_path::ClassicDesktopWrite<'_, '_>,
+        ) -> SessionResult<fast_path::ClassicDesktopDisposition>,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.process_desktop_writes(
+            image,
+            action,
+            frame,
+            received_at,
+            fast_path::BitmapDelivery::Commands,
+            prepare,
+        )
+    }
+
+    fn process_desktop_writes(
+        &mut self,
+        image: &mut DecodedImage,
+        action: Action,
+        frame: &[u8],
+        received_at: Option<MonotonicInstant>,
+        delivery: fast_path::BitmapDelivery,
+        mut prepare: impl FnMut(
+            Option<&mut DrdynvcClient>,
+            &mut DecodedImage,
+            fast_path::ClassicDesktopWrite<'_, '_>,
+        ) -> SessionResult<fast_path::ClassicDesktopDisposition>,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
         self.damage_regions.clear();
         let opened;
         let frame = match &self.standard_security {
@@ -280,7 +335,7 @@ impl ActiveStage {
             }
             None => frame,
         };
-        let stage_outputs = self.process_opened(image, action, frame, received_at, &mut prepare)?;
+        let stage_outputs = self.process_opened(image, action, frame, received_at, delivery, &mut prepare)?;
         self.seal_outputs(stage_outputs)
     }
 
@@ -290,7 +345,12 @@ impl ActiveStage {
         action: Action,
         frame: &[u8],
         received_at: Option<MonotonicInstant>,
-        desktop_base: &mut impl FnMut(&mut DrdynvcClient, &mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
+        delivery: fast_path::BitmapDelivery,
+        desktop_base: &mut impl FnMut(
+            Option<&mut DrdynvcClient>,
+            &mut DecodedImage,
+            fast_path::ClassicDesktopWrite<'_, '_>,
+        ) -> SessionResult<fast_path::ClassicDesktopDisposition>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
@@ -299,15 +359,20 @@ impl ActiveStage {
                 // the entire frame as opened.
                 self.x224_processor.record_bandwidth_bytes(frame.len());
                 let mut output = WriteBuf::new();
-                let mut prepare =
-                    |image: &mut DecodedImage| apply_desktop_base(&mut self.x224_processor, image, desktop_base);
+
                 let processor_updates = self.fast_path_processor.process_with_desktop_base(
                     image,
                     frame,
                     &mut output,
                     &mut self.bulk_decompressor,
-                    &mut prepare,
-                    true,
+                    &mut |image, write| {
+                        desktop_base(
+                            self.x224_processor.get_svc_processor_mut::<DrdynvcClient>(),
+                            image,
+                            write,
+                        )
+                    },
+                    delivery,
                 )?;
                 (
                     vec![ActiveStageOutput::ResponseFrame(output.into_inner())],
@@ -329,7 +394,14 @@ impl ActiveStage {
                                 image,
                                 self.window_support_level,
                                 &data,
-                                &mut |image| apply_desktop_base(&mut self.x224_processor, image, desktop_base),
+                                delivery,
+                                &mut |image, write| {
+                                    desktop_base(
+                                        self.x224_processor.get_svc_processor_mut::<DrdynvcClient>(),
+                                        image,
+                                        write,
+                                    )
+                                },
                             )?;
                             processor_updates.extend(updates);
                             if let Some(windowing_orders) = windowing_orders {
@@ -1177,17 +1249,6 @@ impl core::fmt::Display for GracefulDisconnectReason {
     }
 }
 
-fn apply_desktop_base(
-    x224: &mut x224::Processor,
-    image: &mut DecodedImage,
-    prepare: &mut impl FnMut(&mut DrdynvcClient, &mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-) -> SessionResult<Option<InclusiveRectangle>> {
-    let Some(channel) = x224.get_svc_processor_mut::<DrdynvcClient>() else {
-        return Ok(None);
-    };
-    prepare(channel, image)
-}
-
 /// The caller already holds the same immutable native picture. Keep the legacy
 /// framebuffer coherent for later operations and report any local pointer overlay.
 pub fn install_delivered_desktop_base(
@@ -1228,9 +1289,14 @@ fn process_slow_path_graphics(
     window_support_level: Option<WindowSupportLevel>,
     data: &[u8],
 ) -> SessionResult<(Vec<UpdateKind>, Option<Vec<WindowingOrder>>)> {
-    process_slow_path_graphics_with_desktop_base(fast_path_processor, image, window_support_level, data, &mut |_| {
-        Ok(None)
-    })
+    process_slow_path_graphics_with_desktop_base(
+        fast_path_processor,
+        image,
+        window_support_level,
+        data,
+        fast_path::BitmapDelivery::Damage,
+        &mut |_, _| Ok(fast_path::ClassicDesktopDisposition::Rasterise(None)),
+    )
     .map(|(updates, orders)| (updates.into_iter().map(|update| update.kind).collect(), orders))
 }
 
@@ -1240,7 +1306,11 @@ fn process_slow_path_graphics_with_desktop_base(
     image: &mut DecodedImage,
     window_support_level: Option<WindowSupportLevel>,
     data: &[u8],
-    prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
+    delivery: fast_path::BitmapDelivery,
+    prepare: &mut impl FnMut(
+        &mut DecodedImage,
+        fast_path::ClassicDesktopWrite<'_, '_>,
+    ) -> SessionResult<fast_path::ClassicDesktopDisposition>,
 ) -> SessionResult<(Vec<ReceivedUpdate>, Option<Vec<WindowingOrder>>)> {
     let mut src = ReadCursor::new(data);
     let update_type = slow_path::read_graphics_update_type(&mut src).map_err(SessionError::decode)?;
@@ -1249,7 +1319,7 @@ fn process_slow_path_graphics_with_desktop_base(
         GraphicsUpdateType::Bitmap => {
             let bitmap = slow_path::decode_slow_path_bitmap(&mut src).map_err(SessionError::decode)?;
             fast_path_processor
-                .process_bitmap_update_with_desktop_base(image, bitmap, prepare, true)
+                .process_bitmap_update_with_desktop_base(image, bitmap, prepare, delivery)
                 .map(|update| (vec![update], None))
         }
         GraphicsUpdateType::Orders => {
@@ -1452,6 +1522,143 @@ mod tests {
     use ironrdp_rdpei::pdu::{PenEventPdu, RdpInputProtocolVersion, RdpeiPdu, ScReadyPdu, TouchEventPdu};
 
     #[test]
+    fn classic_bitmap_commands_preserve_order_and_restore_before_rasterising() {
+        use fast_path::{BitmapDelivery, ClassicDesktopDisposition, ClassicDesktopWrite};
+        use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
+        use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
+
+        fn rect(x: u16) -> InclusiveRectangle {
+            InclusiveRectangle {
+                left: x,
+                top: 0,
+                right: x,
+                bottom: 0,
+            }
+        }
+        fn bitmap<'a>(x: u16, bpp: u16, flags: Compression, bytes: &'a [u8]) -> BitmapData<'a> {
+            BitmapData {
+                rectangle: rect(x),
+                width: 1,
+                height: 1,
+                bits_per_pixel: bpp,
+                compression_flags: flags,
+                compressed_data_header: None,
+                bitmap_data: bytes,
+            }
+        }
+        fn fragment(bytes: &[u8], fragmentation: Fragmentation) -> Vec<u8> {
+            let pdu = encode_vec(&FastPathUpdatePdu {
+                fragmentation,
+                update_code: UpdateCode::Bitmap,
+                compression_flags: None,
+                compression_type: None,
+                data: bytes,
+            })
+            .unwrap();
+            let mut packet = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), pdu.len())).unwrap();
+            packet.extend(pdu);
+            packet
+        }
+
+        let mut stage = ActiveStageBuilder {
+            static_channels: StaticChannelSet::new(),
+            user_channel_id: 1001,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 1,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+            standard_security: None,
+        }
+        .build();
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 2, 1);
+        let initial = image.data().to_vec();
+        let mut external = initial.clone();
+
+        // An RDP6 planar pixel followed by an overlapping raw BGR update.
+        let body = encode_vec(&BitmapUpdateData {
+            rectangles: vec![
+                bitmap(
+                    0,
+                    32,
+                    Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR,
+                    &[0x20, 10, 20, 30],
+                ),
+                bitmap(0, 24, Compression::empty(), &[60, 50, 40, 0]),
+            ],
+        })
+        .unwrap();
+
+        let mut callback_count = 0;
+        for (bytes, part) in [(&body[..5], Fragmentation::First), (&body[5..], Fragmentation::Last)] {
+            let outputs = stage
+                .process_with_classic_writes(
+                    &mut image,
+                    Action::FastPath,
+                    &fragment(bytes, part),
+                    None,
+                    |channel, _, write| {
+                        assert!(channel.is_none(), "classic-only negotiation needs no graphics channel");
+                        let ClassicDesktopWrite::Bitmap { update, .. } = write else {
+                            panic!("expected bitmap commands");
+                        };
+                        callback_count += 1;
+                        for bitmap in &update.rectangles {
+                            let rgb = match (bitmap.bits_per_pixel, bitmap.bitmap_data) {
+                                (32, [0x20, r, g, b]) => [*r, *g, *b, 255],
+                                (24, [b, g, r, _]) => [*r, *g, *b, 255],
+                                _ => panic!("unexpected patch"),
+                            };
+                            let offset = usize::from(bitmap.rectangle.left) * 4;
+                            external[offset..offset + 4].copy_from_slice(&rgb);
+                        }
+                        Ok(ClassicDesktopDisposition::Consumed)
+                    },
+                )
+                .unwrap();
+            assert!(
+                outputs
+                    .iter()
+                    .all(|output| !matches!(output, ActiveStageOutput::GraphicsUpdate(_)))
+            );
+        }
+        assert_eq!(callback_count, 1, "dispatch once after reassembly");
+        assert_eq!(image.data(), initial, "no duplicate rasterisation");
+        assert_eq!(&external[..4], &[40, 50, 60, 255]);
+
+        // A slow-path raw write falls back to the ordinary raster. Its destination
+        // excludes the earlier pixel, so a missing handoff loses the overlap result.
+        let slow = encode_vec(&BitmapUpdateData {
+            rectangles: vec![bitmap(1, 24, Compression::empty(), &[90, 80, 70, 0])],
+        })
+        .unwrap();
+        let (updates, _) = process_slow_path_graphics_with_desktop_base(
+            &mut stage.fast_path_processor,
+            &mut image,
+            None,
+            &slow,
+            BitmapDelivery::Commands,
+            &mut |image, write| {
+                assert!(matches!(write, ClassicDesktopWrite::Bitmap { .. }));
+                let area = ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 2,
+                    bottom: 1,
+                };
+                let damage = install_delivered_desktop_base(image, area, core::mem::take(&mut external))?;
+                Ok(ClassicDesktopDisposition::Rasterise(damage))
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(updates.as_slice(), [ReceivedUpdate { kind: UpdateKind::Region(area), .. }] if *area == rect(1))
+        );
+        assert_eq!(image.data(), [40, 50, 60, 255, 70, 80, 90, 255]);
+    }
+
+    #[test]
     fn legacy_bitmap_reports_precise_damage_with_the_public_bounds_and_exact_rgb() {
         use ironrdp_pdu::bitmap::{BitmapData, BitmapUpdateData, Compression};
         use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
@@ -1546,7 +1753,8 @@ mod tests {
             &mut slow_image,
             None,
             &data,
-            &mut |_| Ok(None),
+            fast_path::BitmapDelivery::Damage,
+            &mut |_, _| Ok(fast_path::ClassicDesktopDisposition::Rasterise(None)),
         )
         .unwrap();
         let [update] = updates.as_slice() else {

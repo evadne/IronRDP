@@ -159,6 +159,45 @@ fn coalesce_bitmap_stripes(mut regions: Vec<InclusiveRectangle>) -> Option<Vec<I
         .then_some(regions)
 }
 
+/// A classic desktop write after security, bulk expansion and update reassembly.
+/// Bitmap payloads and the current indexed-colour palette are borrowed for this call.
+pub enum ClassicDesktopWrite<'a, 'wire> {
+    /// Rectangles have valid source/destination geometry and retain wire order.
+    /// Pixel data still uses its declared encoding and must be validated by its decoder.
+    Bitmap {
+        update: &'a BitmapUpdateData<'wire>,
+        palette: &'a [[u8; 3]; 256],
+    },
+    /// A surface write, invalid bitmap geometry, or software pointer composition requires the ordinary raster.
+    Raster,
+}
+
+/// Ownership of one complete write.
+pub enum ClassicDesktopDisposition {
+    /// The external renderer accepted every rectangle in order and owns their damage.
+    Consumed,
+    /// The caller has made the ordinary desktop coherent and returns any damage incurred in doing so.
+    Rasterise(Option<InclusiveRectangle>),
+}
+
+impl ClassicDesktopDisposition {
+    fn required_raster(self) -> SessionResult<Option<InclusiveRectangle>> {
+        match self {
+            Self::Rasterise(region) => Ok(region),
+            Self::Consumed => Err(SessionError::general(
+                "classic desktop write requires the ordinary raster",
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitmapDelivery {
+    Bounds,
+    Damage,
+    Commands,
+}
+
 pub struct Processor {
     complete_data: CompleteData,
     rfx_handler: rfx::DecodingContext,
@@ -206,8 +245,15 @@ impl Processor {
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
     ) -> SessionResult<Vec<UpdateKind>> {
-        self.process_with_desktop_base(image, input, output, bulk_decompressor, &mut |_| Ok(None), false)
-            .map(|updates| updates.into_iter().map(|update| update.kind).collect())
+        self.process_with_desktop_base(
+            image,
+            input,
+            output,
+            bulk_decompressor,
+            &mut |_, _| Ok(ClassicDesktopDisposition::Rasterise(None)),
+            BitmapDelivery::Bounds,
+        )
+        .map(|updates| updates.into_iter().map(|update| update.kind).collect())
     }
 
     pub(crate) fn process_with_desktop_base(
@@ -216,8 +262,8 @@ impl Processor {
         input: &[u8],
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
-        prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-        collect_bitmap_damage: bool,
+        prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
+        delivery: BitmapDelivery,
     ) -> SessionResult<Vec<ReceivedUpdate>> {
         let mut processor_updates = Vec::new();
 
@@ -235,14 +281,8 @@ impl Processor {
         // A single FastPath output PDU can contain multiple updates.
         // Loop over all updates within the PDU payload.
         while !input.is_empty() {
-            let update_result = self.process_single_update(
-                &mut input,
-                image,
-                output,
-                bulk_decompressor,
-                prepare,
-                collect_bitmap_damage,
-            )?;
+            let update_result =
+                self.process_single_update(&mut input, image, output, bulk_decompressor, prepare, delivery)?;
             processor_updates.extend(update_result);
         }
 
@@ -256,8 +296,8 @@ impl Processor {
         image: &mut DecodedImage,
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
-        prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-        collect_bitmap_damage: bool,
+        prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
+        delivery: BitmapDelivery,
     ) -> SessionResult<Vec<ReceivedUpdate>> {
         let mut processor_updates = Vec::new();
 
@@ -319,7 +359,7 @@ impl Processor {
                         command,
                         SurfaceCommand::SetSurfaceBits(_) | SurfaceCommand::StreamSurfaceBits(_)
                     )
-                }) && let Some(region) = prepare(image)?
+                }) && let Some(region) = prepare(image, ClassicDesktopWrite::Raster)?.required_raster()?
                 {
                     processor_updates.push(UpdateKind::Region(region).into());
                 }
@@ -328,8 +368,7 @@ impl Processor {
             }
             Ok(FastPathUpdate::Bitmap(bitmap_update)) => {
                 trace!("Received bitmap update");
-                let update =
-                    self.process_bitmap_update_with_desktop_base(image, bitmap_update, prepare, collect_bitmap_damage)?;
+                let update = self.process_bitmap_update_with_desktop_base(image, bitmap_update, prepare, delivery)?;
                 processor_updates.push(update);
             }
             Ok(FastPathUpdate::Pointer(update)) => {
@@ -424,24 +463,52 @@ impl Processor {
         image: &mut DecodedImage,
         bitmap_update: BitmapUpdateData<'_>,
     ) -> SessionResult<Vec<UpdateKind>> {
-        self.process_bitmap_update_with_desktop_base(image, bitmap_update, &mut |_| Ok(None), false)
-            .map(|update| vec![update.kind])
+        self.process_bitmap_update_with_desktop_base(
+            image,
+            bitmap_update,
+            &mut |_, _| Ok(ClassicDesktopDisposition::Rasterise(None)),
+            BitmapDelivery::Bounds,
+        )
+        .map(|update| vec![update.kind])
     }
 
     pub(crate) fn process_bitmap_update_with_desktop_base(
         &mut self,
         image: &mut DecodedImage,
         bitmap_update: BitmapUpdateData<'_>,
-        prepare: &mut impl FnMut(&mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
-        collect_bitmap_damage: bool,
+        prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
+        delivery: BitmapDelivery,
     ) -> SessionResult<ReceivedUpdate> {
         let count = bitmap_update.rectangles.len();
-        let mut bounds = if count == 0 { None } else { prepare(image)? };
+        let mut bounds = if count == 0 {
+            None
+        } else if delivery == BitmapDelivery::Commands
+            && !self.pointer_software_rendering
+            && bitmap_update.rectangles.iter().all(|rect| {
+                image
+                    .bitmap_destination(&rect.rectangle, rect.width, rect.height)
+                    .is_some()
+            })
+        {
+            match prepare(
+                image,
+                ClassicDesktopWrite::Bitmap {
+                    update: &bitmap_update,
+                    palette: self.palette.colors(),
+                },
+            )? {
+                ClassicDesktopDisposition::Consumed => return Ok(UpdateKind::None.into()),
+                ClassicDesktopDisposition::Rasterise(region) => region,
+            }
+        } else {
+            prepare(image, ClassicDesktopWrite::Raster)?.required_raster()?
+        };
         // The prepared native base is a verified whole desktop. Keep it in the
         // legacy notification and skip precise metadata for this update.
-        let mut bitmap_damage =
-            (collect_bitmap_damage && bounds.is_none() && (2..=BITMAP_DAMAGE_INPUT_LIMIT).contains(&count))
-                .then(|| Vec::with_capacity(count));
+        let mut bitmap_damage = (delivery != BitmapDelivery::Bounds
+            && bounds.is_none()
+            && (2..=BITMAP_DAMAGE_INPUT_LIMIT).contains(&count))
+        .then(|| Vec::with_capacity(count));
         let mut buf = Vec::new();
 
         for update in bitmap_update.rectangles {
