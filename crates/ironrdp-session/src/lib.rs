@@ -22,7 +22,7 @@ use core::fmt;
 pub use active_stage::composite_graphics_updates;
 pub use active_stage::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, CompositedGraphics, GracefulDisconnectReason,
-    composite_graphics_pipeline, install_desktop_base,
+    composite_graphics_pipeline, install_delivered_desktop_base, install_desktop_base,
 };
 pub use fast_path::{BulkDecompressionErrorKind, FastPathBulkDecompressionFailure};
 #[cfg(all(feature = "__test", feature = "qoiz"))]

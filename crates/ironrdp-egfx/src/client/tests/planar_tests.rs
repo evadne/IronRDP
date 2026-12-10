@@ -177,6 +177,20 @@ fn classic_draw_takes_completed_native_base_while_open_planar_frame_stays_separa
 }
 
 #[test]
+// Oracle: the caller received red but did not take the later completed picture containing green.
+fn undelivered_commit_requires_a_complete_base_at_classic_handoff() {
+    let mut client = new_desktop(false);
+    commit_red(&mut client);
+    assert!(client.native_base_delivered());
+    start_frame(&mut client, 8);
+    draw(&mut client, 1, GREEN);
+    end_frame(&mut client, 8);
+    assert!(!client.native_base_delivered());
+    let (_, base) = client.take_native_desktop_base().unwrap().unwrap();
+    assert_eq!(&base[..8], [RED, GREEN].concat());
+}
+
+#[test]
 // oracle: spec MS-RDPEGFX §3.3.5.6 and §3.3.5.7; cache copies see all preceding surface writes.
 fn cache_read_and_paste_see_open_planar_writes_before_frame_commit() {
     let mut client = new_desktop(false);

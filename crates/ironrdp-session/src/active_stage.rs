@@ -253,6 +253,24 @@ impl ActiveStage {
             &DecodedImage,
         ) -> SessionResult<Option<(ExclusiveRectangle, Vec<u8>)>>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
+        self.process_with_prepared_desktop(image, action, frame, received_at, |channel, image| {
+            let Some((area, rgba)) = desktop_base(channel, image)? else {
+                return Ok(None);
+            };
+            install_desktop_base(image, area, rgba).map(Some)
+        })
+    }
+
+    /// Prepare the current desktop before a legacy write and report only the damage
+    /// caused by preparation. The subsequent write reports its own damage.
+    pub fn process_with_prepared_desktop(
+        &mut self,
+        image: &mut DecodedImage,
+        action: Action,
+        frame: &[u8],
+        received_at: Option<MonotonicInstant>,
+        mut prepare: impl FnMut(&mut DrdynvcClient, &mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
+    ) -> SessionResult<Vec<ActiveStageOutput>> {
         self.damage_regions.clear();
         let opened;
         let frame = match &self.standard_security {
@@ -262,7 +280,7 @@ impl ActiveStage {
             }
             None => frame,
         };
-        let stage_outputs = self.process_opened(image, action, frame, received_at, &mut desktop_base)?;
+        let stage_outputs = self.process_opened(image, action, frame, received_at, &mut prepare)?;
         self.seal_outputs(stage_outputs)
     }
 
@@ -272,10 +290,7 @@ impl ActiveStage {
         action: Action,
         frame: &[u8],
         received_at: Option<MonotonicInstant>,
-        desktop_base: &mut impl FnMut(
-            &mut DrdynvcClient,
-            &DecodedImage,
-        ) -> SessionResult<Option<(ExclusiveRectangle, Vec<u8>)>>,
+        desktop_base: &mut impl FnMut(&mut DrdynvcClient, &mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
     ) -> SessionResult<Vec<ActiveStageOutput>> {
         let (mut stage_outputs, processor_updates) = match action {
             Action::FastPath => {
@@ -1165,15 +1180,23 @@ impl core::fmt::Display for GracefulDisconnectReason {
 fn apply_desktop_base(
     x224: &mut x224::Processor,
     image: &mut DecodedImage,
-    provide: &mut impl FnMut(&mut DrdynvcClient, &DecodedImage) -> SessionResult<Option<(ExclusiveRectangle, Vec<u8>)>>,
+    prepare: &mut impl FnMut(&mut DrdynvcClient, &mut DecodedImage) -> SessionResult<Option<InclusiveRectangle>>,
 ) -> SessionResult<Option<InclusiveRectangle>> {
     let Some(channel) = x224.get_svc_processor_mut::<DrdynvcClient>() else {
         return Ok(None);
     };
-    let Some((area, rgba)) = provide(channel, image)? else {
-        return Ok(None);
-    };
-    install_desktop_base(image, area, rgba).map(Some)
+    prepare(channel, image)
+}
+
+/// The caller already holds the same immutable native picture. Keep the legacy
+/// framebuffer coherent for later operations and report any local pointer overlay.
+pub fn install_delivered_desktop_base(
+    image: &mut DecodedImage,
+    area: ExclusiveRectangle,
+    rgba: Vec<u8>,
+) -> SessionResult<Option<InclusiveRectangle>> {
+    install_desktop_base(image, area, rgba)?;
+    Ok(image.visible_pointer_region())
 }
 
 /// Install one validated whole desktop before applying its later changes.
@@ -1642,6 +1665,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             events.iter().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn restoring_a_delivered_desktop_reports_only_the_software_pointer() {
+        let area = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 3,
+            bottom: 2,
+        };
+        let base = [10, 20, 30, 255].repeat(6);
+        let mut image = DecodedImage::new(PixelFormat::RgbA32, 3, 2);
+        assert_eq!(
+            install_delivered_desktop_base(&mut image, area.clone(), base.clone()).unwrap(),
+            None
+        );
+        assert_eq!(image.data(), base);
+
+        image.move_pointer(1, 1).unwrap();
+        image
+            .update_pointer(Arc::new(DecodedPointer {
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bitmap_data: vec![255; 4],
+            }))
+            .unwrap();
+        let next = [1, 2, 3, 255].repeat(6);
+        let damage = install_delivered_desktop_base(&mut image, area, next.clone()).unwrap();
+        assert_eq!(
+            damage,
+            Some(InclusiveRectangle {
+                left: 1,
+                top: 1,
+                right: 1,
+                bottom: 1
+            })
+        );
+        assert_eq!(&image.data()[16..20], &[255; 4]);
+        image.hide_pointer().unwrap();
+        assert_eq!(image.data(), next);
     }
 
     #[test]

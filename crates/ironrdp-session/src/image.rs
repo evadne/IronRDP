@@ -300,12 +300,7 @@ impl DecodedImage {
             return Ok(None);
         }
 
-        let dest_rect = InclusiveRectangle {
-            left: self.pointer_draw_x,
-            top: self.pointer_draw_y,
-            right: self.pointer_draw_x + self.pointer_src_rect.width() - 1,
-            bottom: self.pointer_draw_y + self.pointer_src_rect.height() - 1,
-        };
+        let dest_rect = self.pointer_destination();
 
         if dest_rect.width() == 0 || dest_rect.height() == 0 {
             return Ok(None);
@@ -506,15 +501,22 @@ impl DecodedImage {
         }
     }
 
-    fn is_pointer_redraw_required(&self, update_rectangle: &InclusiveRectangle) -> bool {
-        let pointer_dest_rect = InclusiveRectangle {
+    pub(crate) fn visible_pointer_region(&self) -> Option<InclusiveRectangle> {
+        (self.show_pointer && self.pointer.is_some() && self.pointer_visible_on_screen)
+            .then(|| self.pointer_destination())
+    }
+
+    fn pointer_destination(&self) -> InclusiveRectangle {
+        InclusiveRectangle {
             left: self.pointer_draw_x,
             top: self.pointer_draw_y,
             right: self.pointer_draw_x + self.pointer_src_rect.width() - 1,
             bottom: self.pointer_draw_y + self.pointer_src_rect.height() - 1,
-        };
+        }
+    }
 
-        update_rectangle.intersect(&pointer_dest_rect).is_some() && self.show_pointer
+    fn is_pointer_redraw_required(&self, update_rectangle: &InclusiveRectangle) -> bool {
+        self.show_pointer && update_rectangle.intersect(&self.pointer_destination()).is_some()
     }
 
     /// This method should be called BEFORE and framebuffer updates, with the update rectangle,

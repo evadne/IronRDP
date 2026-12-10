@@ -535,6 +535,7 @@ pub struct GraphicsPipelineClient {
     native_owner: Option<u16>,
     native_dirty: bool,
     ready_native: Option<CompletedNativePicture>,
+    native_base_delivered: bool,
     native_packed: NativePacked,
     pending_output_reset: Option<(u16, u16)>,
 
@@ -577,6 +578,7 @@ impl GraphicsPipelineClient {
             native_owner: None,
             native_dirty: false,
             ready_native: None,
+            native_base_delivered: false,
             native_packed: NativePacked::default(),
             pending_output_reset: None,
             persistent_cache: None,
@@ -671,6 +673,7 @@ impl GraphicsPipelineClient {
         self.native_owner = None;
         self.native_dirty = false;
         self.ready_native = None;
+        self.native_base_delivered = false;
         self.native_packed.reset();
         // A full channel reset restarts codec contexts, unlike the output-only ResetGraphics PDU.
         self.clearcodec_decoder = None;
@@ -753,7 +756,15 @@ impl GraphicsPipelineClient {
 
     /// Takes ownership of the complete native picture with its original EndFrame identity.
     pub fn take_completed_native_picture(&mut self) -> Option<CompletedNativePicture> {
-        self.ready_native.take()
+        let picture = self.ready_native.take()?;
+        self.native_base_delivered = true;
+        Some(picture)
+    }
+
+    /// Whether the current committed native base has already been returned to the caller.
+    /// Several GFX PDUs, including two EndFrames, may arrive in one channel message.
+    pub fn native_base_delivered(&self) -> bool {
+        self.native_base_delivered
     }
 
     fn whole_native_desktop() -> ExclusiveRectangle {
@@ -786,6 +797,7 @@ impl GraphicsPipelineClient {
     }
 
     fn take_completed_native_base(&mut self) -> PduResult<Option<(ExclusiveRectangle, Vec<u8>)>> {
+        self.native_base_delivered = false;
         if let Some(backend) = self.native_packed.backend.as_mut() {
             if let Some((width, height, rgba)) = backend
                 .take_committed_rgba()
@@ -935,6 +947,7 @@ impl GraphicsPipelineClient {
             .backend
             .as_mut()
             .expect("packed desktop has an owner");
+        self.native_base_delivered = false;
         self.ready_native = match backend
             .complete()
             .map_err(|error| pdu_other_err!("commit packed desktop", source: error))?
@@ -1004,6 +1017,7 @@ impl GraphicsPipelineClient {
             self.native_owner = None;
             self.native_dirty = false;
             self.ready_native = None;
+            self.native_base_delivered = false;
             self.native_packed.reset();
         } else if self.native_owner.is_some() && !native_compatible {
             self.materialise_native()?;
@@ -2345,6 +2359,7 @@ impl GraphicsPipelineClient {
         } else if let Some(surface) = self.native_owner {
             let damage = self.compositor.take_native_surface_damage();
             if self.native_dirty {
+                self.native_base_delivered = false;
                 self.ready_native = None;
                 let decoder = self
                     .h264_decoder
