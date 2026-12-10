@@ -263,12 +263,15 @@ impl Processor {
         output: &mut WriteBuf,
         bulk_decompressor: &mut Option<BulkCompressor>,
         prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
-        delivery: BitmapDelivery,
+        mut delivery: BitmapDelivery,
     ) -> SessionResult<Vec<ReceivedUpdate>> {
         let mut processor_updates = Vec::new();
 
         if let Some((x, y)) = self.mouse_pos_update.take() {
             if let Some(rect) = image.move_pointer(x, y)? {
+                if delivery == BitmapDelivery::Commands {
+                    delivery = BitmapDelivery::Damage;
+                }
                 processor_updates.push(UpdateKind::Region(rect).into());
             }
         }
@@ -283,6 +286,15 @@ impl Processor {
         while !input.is_empty() {
             let update_result =
                 self.process_single_update(&mut input, image, output, bulk_decompressor, prepare, delivery)?;
+            // Raster damage reaches the caller when this PDU returns.
+            // A later external draw must not overtake that pending publication.
+            if delivery == BitmapDelivery::Commands
+                && update_result
+                    .iter()
+                    .any(|update| matches!(update.kind, UpdateKind::Region(_)))
+            {
+                delivery = BitmapDelivery::Damage;
+            }
             processor_updates.extend(update_result);
         }
 
@@ -354,17 +366,21 @@ impl Processor {
             }
             Ok(FastPathUpdate::SurfaceCommands(surface_commands)) => {
                 trace!("Received Surface Commands: {} pieces", surface_commands.len());
-                if surface_commands.iter().any(|command| {
+                let writes_pixels = surface_commands.iter().any(|command| {
                     matches!(
                         command,
                         SurfaceCommand::SetSurfaceBits(_) | SurfaceCommand::StreamSurfaceBits(_)
                     )
-                }) && let Some(region) = prepare(image, ClassicDesktopWrite::Raster)?.required_raster()?
-                {
+                });
+                if writes_pixels && let Some(region) = prepare(image, ClassicDesktopWrite::Raster)?.required_raster()? {
                     processor_updates.push(UpdateKind::Region(region).into());
                 }
                 let update_region = self.process_surface_commands(image, output, surface_commands)?;
-                processor_updates.push(UpdateKind::Region(update_region).into());
+                // Markers still generate their replies. They do not paint the
+                // origin pixel of a desktop owned by the external target.
+                if writes_pixels || delivery != BitmapDelivery::Commands {
+                    processor_updates.push(UpdateKind::Region(update_region).into());
+                }
             }
             Ok(FastPathUpdate::Bitmap(bitmap_update)) => {
                 trace!("Received bitmap update");

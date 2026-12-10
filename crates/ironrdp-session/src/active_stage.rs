@@ -289,6 +289,8 @@ impl ActiveStage {
 
     /// Offer each classic bitmap batch in wire order before allocating raster output.
     /// The receiver must admit the entire batch or restore the ordinary desktop before returning `Rasterise`.
+    /// After a raster write, remaining writes in the same fast-path PDU use the ordinary desktop so a command
+    /// cannot overtake the raster damage returned to the caller at the end of the PDU.
     /// Other visual channels and consumers of the ordinary image require the same ownership coordination.
     /// A callback error ends processing; retrying the input would advance protocol state twice.
     pub fn process_with_classic_writes(
@@ -1656,6 +1658,42 @@ mod tests {
             matches!(updates.as_slice(), [ReceivedUpdate { kind: UpdateKind::Region(area), .. }] if *area == rect(1))
         );
         assert_eq!(image.data(), [40, 50, 60, 255, 70, 80, 90, 255]);
+
+        // The ordinary damage of the first update becomes visible to the caller
+        // only after this combined PDU returns. Both updates target the same pixel.
+        let update = |update_code, body: &[u8]| {
+            encode_vec(&FastPathUpdatePdu {
+                fragmentation: Fragmentation::Single,
+                update_code,
+                compression_flags: None,
+                compression_type: None,
+                data: body,
+            })
+            .unwrap()
+        };
+        use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
+        let marker = encode_vec(&SurfaceCommand::FrameMarker(FrameMarkerPdu {
+            frame_action: FrameAction::End,
+            frame_id: Some(7),
+        }))
+        .unwrap();
+        let mut updates = update(UpdateCode::SurfaceCommands, &marker);
+        updates.extend(update(UpdateCode::Bitmap, &body));
+        updates.extend(update(UpdateCode::Bitmap, &body));
+        let mut packet = encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), updates.len())).unwrap();
+        packet.extend(updates);
+        let mut offers = Vec::new();
+        stage
+            .process_with_classic_writes(&mut image, Action::FastPath, &packet, None, |_, _, write| {
+                offers.push(matches!(write, ClassicDesktopWrite::Bitmap { .. }));
+                Ok(ClassicDesktopDisposition::Rasterise(None))
+            })
+            .unwrap();
+        assert_eq!(
+            offers,
+            [true, false],
+            "the second bitmap must not overtake pending raster damage"
+        );
     }
 
     #[test]
