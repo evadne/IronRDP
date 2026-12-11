@@ -196,6 +196,27 @@ impl DecodedImage {
         &self.data[start..end]
     }
 
+    /// Write a checked top-down BGRX region without an intermediate packed raster.
+    /// The slice starts at the first destination pixel and ends at the last row's right edge.
+    /// Consecutive rows begin one image stride apart; only the rectangle's visible bytes may be written.
+    pub fn write_bgrx_region(
+        &mut self,
+        area: &InclusiveRectangle,
+        write: impl FnOnce(&mut [u8], usize) -> SessionResult<()>,
+    ) -> SessionResult<InclusiveRectangle> {
+        if self.pixel_format != PixelFormat::BgrX32 || !self.rect_fits(area) {
+            return Err(SessionError::general("invalid BGRX destination region"));
+        }
+        let pointer = self.pointer_rendering_begin(area)?;
+        let stride = self.stride();
+        let start = usize::from(area.top) * stride + usize::from(area.left) * 4;
+        let length = (usize::from(area.height()) - 1) * stride + usize::from(area.width()) * 4;
+        let result = write(&mut self.data[start..start + length], stride);
+        let damage = self.pointer_rendering_end(pointer)?;
+        result?;
+        Ok(damage)
+    }
+
     pub fn height(&self) -> u16 {
         self.height
     }
