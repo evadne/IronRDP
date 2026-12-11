@@ -408,6 +408,9 @@ fn decompress_impl<Mode: DepthMode>(src: &[u8], dst: &mut [u8], row_delta: usize
         }
     }
 
+    // Some senders omit trailing background rows. The result must match a fresh output
+    // buffer even when the caller reuses an allocation from the previous bitmap.
+    dst.inner[dst.pos..].fill(0);
     Ok(())
 }
 

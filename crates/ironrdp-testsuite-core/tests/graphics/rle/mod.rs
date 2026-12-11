@@ -55,3 +55,10 @@ fn decompress_bpp_16(#[case] src: &[u8], #[case] expected: &[u8]) {
     ironrdp_graphics::rle::decompress_16_bpp(src, &mut out, 64, 64).expect("decompress 16 bpp");
     assert_eq!(out, expected);
 }
+
+#[test]
+fn an_omitted_background_row_clears_reused_storage() {
+    let mut destination = vec![0x7f; 2];
+    ironrdp_graphics::rle::decompress_8_bpp(&[0x81, 42], &mut destination, 1, 2).unwrap();
+    assert_eq!(destination, [42, 0]);
+}
