@@ -15,6 +15,7 @@ const TILE_SIZE: u16 = 64;
 pub struct DecodedImage {
     pixel_format: PixelFormat,
     data: Vec<u8>,
+    external: bool,
 
     /// Part of the pointer image which should be drawn
     pointer_src_rect: InclusiveRectangle,
@@ -146,9 +147,18 @@ impl DecodedImage {
     pub fn new(pixel_format: PixelFormat, width: u16, height: u16) -> Self {
         let len = usize::from(width) * usize::from(height) * usize::from(pixel_format.bytes_per_pixel());
 
+        let mut image = Self::new_external(pixel_format, width, height);
+        image.data.resize(len, 0);
+        image.external = false;
+        image
+    }
+
+    /// Retain pointer and desktop geometry for a caller that owns all drawing.
+    pub fn new_external(pixel_format: PixelFormat, width: u16, height: u16) -> Self {
         Self {
             pixel_format,
-            data: vec![0; len],
+            external: true,
+            data: Vec::new(),
             width,
             height,
 
@@ -167,6 +177,10 @@ impl DecodedImage {
             show_pointer: false,
             pointer_visible_on_screen: true,
         }
+    }
+
+    pub fn is_external(&self) -> bool {
+        self.external
     }
 
     pub fn pixel_format(&self) -> PixelFormat {
@@ -223,6 +237,11 @@ impl DecodedImage {
 
     #[cfg_attr(feature = "__test", visibility::make(pub))]
     pub(crate) fn reset_preserving_pointer(&mut self, width: u16, height: u16) -> SessionResult<()> {
+        if self.external {
+            self.width = width;
+            self.height = height;
+            return Ok(());
+        }
         let len = usize::from(width)
             .checked_mul(usize::from(height))
             .and_then(|pixels| pixels.checked_mul(usize::from(self.pixel_format.bytes_per_pixel())))
@@ -546,6 +565,9 @@ impl DecodedImage {
         &mut self,
         update_rectangle: &InclusiveRectangle,
     ) -> SessionResult<PointerRenderingState> {
+        if self.external {
+            return Err(SessionError::general("external desktop has no raster"));
+        }
         if !self.is_pointer_redraw_required(update_rectangle) || self.pointer.is_none() {
             return Ok(PointerRenderingState {
                 redraw: false,

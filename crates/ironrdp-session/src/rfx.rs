@@ -1,5 +1,3 @@
-use core::cmp::min;
-
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::rectangle_processing::Region;
 use ironrdp_graphics::rfx::{TILE_SIZE, TileDecoder};
@@ -16,7 +14,7 @@ pub type FrameId = u32;
 pub struct DecodingContext {
     context: rfx::ContextPdu,
     channels: rfx::ChannelsPdu,
-    tile_decoder: TileDecoder,
+    tile_decoder: Option<Box<TileDecoder>>,
 }
 
 impl Default for DecodingContext {
@@ -27,7 +25,7 @@ impl Default for DecodingContext {
                 entropy_algorithm: EntropyAlgorithm::Rlgr1,
             },
             channels: rfx::ChannelsPdu(Vec::new()),
-            tile_decoder: TileDecoder::new(),
+            tile_decoder: None,
         }
     }
 }
@@ -43,6 +41,25 @@ impl DecodingContext {
         destination: &InclusiveRectangle,
         input: &mut ReadCursor<'_>,
     ) -> SessionResult<(FrameId, InclusiveRectangle)> {
+        let frame = self.frame_tiles(destination, input)?;
+        let decoder = self.tile_decoder.get_or_insert_with(|| Box::new(TileDecoder::new()));
+        let mut damage = frame.clipping.extents.clone();
+        for (rectangle, tile) in tiles_to_rectangles(&frame.set.tiles, destination).zip(&frame.set.tiles) {
+            let pixels = decoder
+                .decode(tile, &frame.set.quants, frame.entropy)
+                .map_err(|e| custom_err!("decode_tile", e))?;
+            let region = image.apply_tile(pixels, PixelFormat::RgbA32, &frame.clipping, &rectangle)?;
+            damage = damage.union(&region);
+        }
+        Ok((frame.id, damage))
+    }
+
+    /// Read the frame and retain codec configuration without expanding coefficients or composing pixels.
+    pub fn frame_tiles<'wire>(
+        &mut self,
+        destination: &InclusiveRectangle,
+        input: &mut ReadCursor<'wire>,
+    ) -> SessionResult<FrameTiles<'wire>> {
         loop {
             let block = rfx::Block::decode(input).map_err(|e| custom_err!("decode block", e))?;
 
@@ -51,7 +68,7 @@ impl DecodingContext {
                     self.process_sync(input)?;
                 }
                 rfx::Block::CodecChannel(rfx::CodecChannel::FrameBegin(f)) => {
-                    return self.process_frame(f, input, image, destination);
+                    return self.process_frame(f, input, destination);
                 }
                 _ => {
                     return Err(reason_err!(
@@ -98,13 +115,12 @@ impl DecodingContext {
     }
 
     #[instrument(skip_all)]
-    fn process_frame(
+    fn process_frame<'wire>(
         &mut self,
         frame_begin: rfx::FrameBeginPdu,
-        input: &mut ReadCursor<'_>,
-        image: &mut DecodedImage,
+        input: &mut ReadCursor<'wire>,
         destination: &InclusiveRectangle,
-    ) -> SessionResult<(FrameId, InclusiveRectangle)> {
+    ) -> SessionResult<FrameTiles<'wire>> {
         let channel = self
             .channels
             .0
@@ -148,27 +164,20 @@ impl DecodingContext {
         let clipping_rectangles = clipping_rectangles(region.rectangles.as_slice(), destination, width, height);
         trace!("Clipping rectangles: {:?}", clipping_rectangles);
 
-        let mut final_update_rectangle = clipping_rectangles.extents.clone();
-
-        for (update_rectangle, tile) in tiles_to_rectangles(tile_set.tiles.as_slice(), destination).zip(&tile_set.tiles)
-        {
-            let tile_output = self
-                .tile_decoder
-                .decode(tile, &tile_set.quants, entropy_algorithm)
-                .map_err(|e| custom_err!("decode_tile", e))?;
-
-            let current_update_rectangle = image.apply_tile(
-                tile_output,
-                PixelFormat::RgbA32,
-                &clipping_rectangles,
-                &update_rectangle,
-            )?;
-
-            final_update_rectangle = final_update_rectangle.union(&current_update_rectangle);
-        }
-
-        Ok((frame_begin.index, final_update_rectangle))
+        Ok(FrameTiles {
+            id: frame_begin.index,
+            set: tile_set,
+            entropy: entropy_algorithm,
+            clipping: clipping_rectangles,
+        })
     }
+}
+
+pub struct FrameTiles<'a> {
+    pub id: FrameId,
+    pub set: rfx::TileSetPdu<'a>,
+    pub entropy: EntropyAlgorithm,
+    pub clipping: Region,
 }
 
 fn clipping_rectangles(
@@ -181,11 +190,19 @@ fn clipping_rectangles(
 
     rectangles
         .iter()
-        .map(|r| InclusiveRectangle {
-            left: min(destination.left + r.x, destination.left + width - 1),
-            top: min(destination.top + r.y, destination.top + height - 1),
-            right: min(destination.left + r.x + r.width - 1, destination.left + width - 1),
-            bottom: min(destination.top + r.y + r.height - 1, destination.top + height - 1),
+        .filter_map(|r| {
+            if r.width == 0 || r.height == 0 || r.x >= width || r.y >= height {
+                return None;
+            }
+            let left = destination.left.checked_add(r.x)?;
+            let top = destination.top.checked_add(r.y)?;
+            let rect = InclusiveRectangle {
+                left,
+                top,
+                right: left.saturating_add(r.width.min(width - r.x) - 1),
+                bottom: top.saturating_add(r.height.min(height - r.y) - 1),
+            };
+            rect.intersect(destination)
         })
         .for_each(|r| clipping_rectangles.union_rectangle(r));
 
@@ -197,10 +214,16 @@ fn tiles_to_rectangles<'a>(
     destination: &'a InclusiveRectangle,
 ) -> impl Iterator<Item = InclusiveRectangle> + 'a {
     tiles.iter().map(|t| InclusiveRectangle {
-        left: destination.left + t.x * TILE_SIZE,
-        top: destination.top + t.y * TILE_SIZE,
-        right: destination.left + t.x * TILE_SIZE + TILE_SIZE - 1,
-        bottom: destination.top + t.y * TILE_SIZE + TILE_SIZE - 1,
+        left: destination.left.saturating_add(t.x.saturating_mul(TILE_SIZE)),
+        top: destination.top.saturating_add(t.y.saturating_mul(TILE_SIZE)),
+        right: destination
+            .left
+            .saturating_add(t.x.saturating_mul(TILE_SIZE))
+            .saturating_add(TILE_SIZE - 1),
+        bottom: destination
+            .top
+            .saturating_add(t.y.saturating_mul(TILE_SIZE))
+            .saturating_add(TILE_SIZE - 1),
     })
 }
 

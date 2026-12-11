@@ -141,6 +141,11 @@ impl TileDecoder {
         }
     }
 
+    /// Borrow the output of the last successful tile decode.
+    pub fn pixels(&self) -> &[u8] {
+        &self.output
+    }
+
     /// Decode one tile into 64x64 RGBA pixels, row-major.
     ///
     /// The returned slice borrows the decoder's output buffer and is overwritten by the next call.

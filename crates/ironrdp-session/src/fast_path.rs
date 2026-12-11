@@ -168,6 +168,20 @@ pub enum ClassicDesktopWrite<'a, 'wire> {
         update: &'a BitmapUpdateData<'wire>,
         palette: &'a [[u8; 3]; 256],
     },
+    /// Tight-packed bottom-up source samples of a raw SurfaceBits command.
+    Surface {
+        destination: InclusiveRectangle,
+        width: u16,
+        height: u16,
+        bpp: u8,
+        bytes: &'wire [u8],
+        palette: &'a [[u8; 3]; 256],
+    },
+    /// Borrowed RemoteFX tile payloads with their quantisation, destination and clipping.
+    RemoteFx {
+        destination: InclusiveRectangle,
+        frame: &'a rfx::FrameTiles<'wire>,
+    },
     /// A surface write, invalid bitmap geometry, or software pointer composition requires the ordinary raster.
     Raster,
 }
@@ -181,6 +195,15 @@ pub enum ClassicDesktopDisposition {
 }
 
 impl ClassicDesktopDisposition {
+    fn require_consumed(self) -> SessionResult<()> {
+        match self {
+            Self::Consumed => Ok(()),
+            Self::Rasterise(_) => Err(SessionError::general(
+                "external desktop write requires command consumption",
+            )),
+        }
+    }
+
     fn required_raster(self) -> SessionResult<Option<InclusiveRectangle>> {
         match self {
             Self::Rasterise(region) => Ok(region),
@@ -372,6 +395,64 @@ impl Processor {
                         SurfaceCommand::SetSurfaceBits(_) | SurfaceCommand::StreamSurfaceBits(_)
                     )
                 });
+                if image.is_external() {
+                    for command in surface_commands {
+                        match command {
+                            SurfaceCommand::FrameMarker(marker) => self.marker_processor.process(&marker, output)?,
+                            SurfaceCommand::SetSurfaceBits(bits) | SurfaceCommand::StreamSurfaceBits(bits) => {
+                                let r = bits.destination;
+                                if r.left >= r.right
+                                    || r.top >= r.bottom
+                                    || r.right > image.width()
+                                    || r.bottom > image.height()
+                                {
+                                    self.request_bitmap_recovery();
+                                    continue;
+                                }
+                                let destination = InclusiveRectangle {
+                                    left: r.left,
+                                    top: r.top,
+                                    right: r.right - 1,
+                                    bottom: r.bottom - 1,
+                                };
+                                let ext = bits.extended_bitmap_data;
+                                if CodecId::from_u8(ext.codec_id) == Some(CODEC_ID_NONE) {
+                                    prepare(
+                                        image,
+                                        ClassicDesktopWrite::Surface {
+                                            width: ext.width,
+                                            height: ext.height,
+                                            bpp: ext.bpp,
+                                            destination,
+                                            bytes: ext.data,
+                                            palette: self.palette.colors(),
+                                        },
+                                    )?
+                                    .require_consumed()?;
+                                } else if CodecId::from_u8(ext.codec_id) == Some(CODEC_ID_REMOTEFX) {
+                                    let mut cursor = ReadCursor::new(ext.data);
+                                    while !cursor.is_empty() {
+                                        let Ok(frame) = self.rfx_handler.frame_tiles(&destination, &mut cursor) else {
+                                            self.request_bitmap_recovery();
+                                            break;
+                                        };
+                                        prepare(
+                                            image,
+                                            ClassicDesktopWrite::RemoteFx {
+                                                destination: destination.clone(),
+                                                frame: &frame,
+                                            },
+                                        )?
+                                        .require_consumed()?;
+                                    }
+                                } else {
+                                    self.request_bitmap_recovery();
+                                }
+                            }
+                        }
+                    }
+                    return Ok(processor_updates);
+                }
                 if writes_pixels && let Some(region) = prepare(image, ClassicDesktopWrite::Raster)?.required_raster()? {
                     processor_updates.push(UpdateKind::Region(region).into());
                 }
@@ -495,6 +576,27 @@ impl Processor {
         prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
         delivery: BitmapDelivery,
     ) -> SessionResult<ReceivedUpdate> {
+        if image.is_external() {
+            let mut update = bitmap_update;
+            let count = update.rectangles.len();
+            update
+                .rectangles
+                .retain(|r| image.bitmap_destination(&r.rectangle, r.width, r.height).is_some());
+            if count != update.rectangles.len() {
+                self.request_bitmap_recovery();
+            }
+            if !update.rectangles.is_empty() {
+                prepare(
+                    image,
+                    ClassicDesktopWrite::Bitmap {
+                        update: &update,
+                        palette: self.palette.colors(),
+                    },
+                )?
+                .require_consumed()?;
+            }
+            return Ok(UpdateKind::None.into());
+        }
         let count = bitmap_update.rectangles.len();
         let mut bounds = if count == 0 {
             None
