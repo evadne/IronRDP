@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use ironrdp_bulk::{BulkCompressor, BulkError};
 use ironrdp_core::{DecodeErrorKind, ReadCursor, WriteBuf, decode_cursor};
@@ -166,6 +166,8 @@ pub enum ClassicDesktopWrite<'a, 'wire> {
     /// Pixel data still uses its declared encoding and must be validated by its decoder.
     Bitmap {
         update: &'a BitmapUpdateData<'wire>,
+        /// Completed multi-fragment allocation containing the borrowed rectangle payloads, when available.
+        backing: Option<&'a Arc<Vec<u8>>>,
         palette: &'a [[u8; 3]; 256],
     },
     /// Tight-packed bottom-up source samples of a raw SurfaceBits command.
@@ -364,10 +366,8 @@ impl Processor {
         trace!(fast_path_update_fragmentation = ?update_pdu.fragmentation);
 
         let attributes = FragmentAttributes::from(&update_pdu);
-        let decompressed_data;
         let update_data = if attributes.compression_flags.is_some_and(|flags| !flags.is_empty()) {
-            decompressed_data = Self::decompress_fragment_data(update_pdu.data, attributes, bulk_decompressor)?;
-            decompressed_data.as_slice()
+            Self::decompress_fragment_data(update_pdu.data, attributes, bulk_decompressor)?
         } else {
             update_pdu.data
         };
@@ -380,7 +380,19 @@ impl Processor {
         };
         let FragmentedUpdate { data, attributes } = data;
 
-        let update = FastPathUpdate::decode_with_code(data.as_slice(), attributes.update_code);
+        let shared;
+        let (data, bitmap_backing) = if image.is_external() && attributes.update_code == UpdateCode::Bitmap {
+            match data {
+                Cow::Owned(bytes) => {
+                    shared = Arc::new(bytes);
+                    (shared.as_slice(), Some(&shared))
+                }
+                Cow::Borrowed(bytes) => (bytes, None),
+            }
+        } else {
+            (data.as_ref(), None)
+        };
+        let update = FastPathUpdate::decode_with_code(data, attributes.update_code);
 
         match update {
             Ok(FastPathUpdate::Orders(orders)) => {
@@ -465,7 +477,13 @@ impl Processor {
             }
             Ok(FastPathUpdate::Bitmap(bitmap_update)) => {
                 trace!("Received bitmap update");
-                let update = self.process_bitmap_update_with_desktop_base(image, bitmap_update, prepare, delivery)?;
+                let update = self.process_bitmap_update_with_desktop_base(
+                    image,
+                    bitmap_update,
+                    prepare,
+                    delivery,
+                    bitmap_backing,
+                )?;
                 processor_updates.push(update);
             }
             Ok(FastPathUpdate::Pointer(update)) => {
@@ -517,11 +535,11 @@ impl Processor {
     pub(crate) fn process_palette_update(&mut self, palette_data: &[u8]) {
         self.palette.process_update(palette_data);
     }
-    fn decompress_fragment_data(
-        data: &[u8],
+    fn decompress_fragment_data<'a>(
+        data: &'a [u8],
         attributes: FragmentAttributes,
-        bulk_decompressor: &mut Option<BulkCompressor>,
-    ) -> SessionResult<Vec<u8>> {
+        bulk_decompressor: &'a mut Option<BulkCompressor>,
+    ) -> SessionResult<&'a [u8]> {
         let decompressor = bulk_decompressor
             .as_mut()
             .ok_or_else(|| reason_err!("FastPath", "received compression control flags without a decompressor"))?;
@@ -541,17 +559,13 @@ impl Processor {
                 )),
             )
         })?;
-        let decompressed_data = decompressed.to_vec();
         debug!(
             compressed_size = data.len(),
-            decompressed_size = decompressed_data.len(),
+            decompressed_size = decompressed.len(),
             compression_type = ?attributes.compression_type,
-            compression_ratio = format_args!("{:.2}x", decompressor.compression_ratio()),
-            total_compressed = decompressor.total_compressed_bytes(),
-            total_uncompressed = decompressor.total_uncompressed_bytes(),
             "Decompressed Fast-Path update fragment"
         );
-        Ok(decompressed_data)
+        Ok(decompressed)
     }
 
     /// Process a bitmap update, shared between fast-path and slow-path pipelines.
@@ -565,6 +579,7 @@ impl Processor {
             bitmap_update,
             &mut |_, _| Ok(ClassicDesktopDisposition::Rasterise(None)),
             BitmapDelivery::Bounds,
+            None,
         )
         .map(|update| vec![update.kind])
     }
@@ -575,6 +590,7 @@ impl Processor {
         bitmap_update: BitmapUpdateData<'_>,
         prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
         delivery: BitmapDelivery,
+        backing: Option<&Arc<Vec<u8>>>,
     ) -> SessionResult<ReceivedUpdate> {
         if image.is_external() {
             let mut update = bitmap_update;
@@ -590,6 +606,7 @@ impl Processor {
                     image,
                     ClassicDesktopWrite::Bitmap {
                         update: &update,
+                        backing,
                         palette: self.palette.colors(),
                     },
                 )?
@@ -612,6 +629,7 @@ impl Processor {
                 image,
                 ClassicDesktopWrite::Bitmap {
                     update: &bitmap_update,
+                    backing,
                     palette: self.palette.colors(),
                 },
             )? {
@@ -1226,14 +1244,14 @@ impl From<&FastPathUpdatePdu<'_>> for FragmentAttributes {
 }
 
 #[derive(Debug, PartialEq)]
-struct FragmentedUpdate {
-    data: Vec<u8>,
+struct FragmentedUpdate<T> {
+    data: T,
     attributes: FragmentAttributes,
 }
 
 #[derive(Debug, PartialEq)]
 struct CompleteData {
-    fragmented_data: Option<FragmentedUpdate>,
+    fragmented_data: Option<FragmentedUpdate<Vec<u8>>>,
 }
 
 impl CompleteData {
@@ -1241,18 +1259,18 @@ impl CompleteData {
         Self { fragmented_data: None }
     }
 
-    fn process_data(
+    fn process_data<'a>(
         &mut self,
-        data: &[u8],
+        data: &'a [u8],
         fragmentation: Fragmentation,
         attributes: FragmentAttributes,
-    ) -> SessionResult<Option<FragmentedUpdate>> {
+    ) -> SessionResult<Option<FragmentedUpdate<Cow<'a, [u8]>>>> {
         match fragmentation {
             Fragmentation::Single => {
                 self.check_data_is_empty();
 
                 Ok(Some(FragmentedUpdate {
-                    data: data.to_vec(),
+                    data: Cow::Borrowed(data),
                     attributes,
                 }))
             }
@@ -1274,7 +1292,10 @@ impl CompleteData {
             Fragmentation::Last => {
                 self.append_data(data, attributes)?;
 
-                Ok(self.fragmented_data.take())
+                Ok(self.fragmented_data.take().map(|update| FragmentedUpdate {
+                    data: Cow::Owned(update.data),
+                    attributes: update.attributes,
+                }))
             }
         }
     }
@@ -1739,6 +1760,23 @@ mod compression_tests {
     use super::*;
 
     #[test]
+    fn complete_single_update_borrows_the_fragment() {
+        let mut fragments = CompleteData::new();
+        let attributes = FragmentAttributes {
+            fragmentation: Fragmentation::Single,
+            update_code: UpdateCode::Bitmap,
+            compression_flags: None,
+            compression_type: None,
+        };
+        let bytes = [1, 2, 3];
+        let complete = fragments
+            .process_data(&bytes, Fragmentation::Single, attributes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.data.as_ptr(), bytes.as_ptr());
+    }
+
+    #[test]
     fn fragmented_updates_reassemble_with_initial_attributes() {
         let mut complete_data = CompleteData::new();
         let first_attributes = FragmentAttributes {
@@ -1764,7 +1802,7 @@ mod compression_tests {
                 .process_data(b"last", Fragmentation::Last, last_attributes)
                 .expect("last fragment should be accepted"),
             Some(FragmentedUpdate {
-                data: b"firstlast".to_vec(),
+                data: Cow::Owned(b"firstlast".to_vec()),
                 attributes: first_attributes,
             })
         );

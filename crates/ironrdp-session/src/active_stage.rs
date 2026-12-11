@@ -1321,7 +1321,7 @@ fn process_slow_path_graphics_with_desktop_base(
         GraphicsUpdateType::Bitmap => {
             let bitmap = slow_path::decode_slow_path_bitmap(&mut src).map_err(SessionError::decode)?;
             fast_path_processor
-                .process_bitmap_update_with_desktop_base(image, bitmap, prepare, delivery)
+                .process_bitmap_update_with_desktop_base(image, bitmap, prepare, delivery, None)
                 .map(|update| (vec![update], None))
         }
         GraphicsUpdateType::Orders => {
