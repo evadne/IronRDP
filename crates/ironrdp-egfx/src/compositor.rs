@@ -423,7 +423,7 @@ impl Compositor {
     /// Refusing rather than erroring keeps the existing contract for allocations
     /// the compositor declines: the surface or slot simply does not exist, and
     /// commands targeting it become no-ops.
-    fn charge(&mut self, len: usize) -> bool {
+    pub(crate) fn charge(&mut self, len: usize) -> bool {
         match self.allocated_bytes.checked_add(len) {
             Some(total) if total <= MAX_COMPOSITOR_BYTES => {
                 self.allocated_bytes = total;
@@ -457,13 +457,21 @@ impl Compositor {
         self.surfaces.contains_key(&id) && self.charge(len)
     }
 
+    pub(crate) fn valid_surface_dimensions(width: u16, height: u16) -> bool {
+        width != 0
+            && height != 0
+            && width <= MAX_SURFACE_DIM
+            && height <= MAX_SURFACE_DIM
+            && usize::from(width) * usize::from(height) <= MAX_COMPOSITOR_BYTES / BYTES_PER_PIXEL
+    }
+
     /// Handle `CreateSurface`: allocate a zeroed RGBA8888 canvas.
     ///
     /// Surfaces beyond [`MAX_SURFACE_DIM`] on either edge are skipped rather than
     /// allocated; subsequent commands targeting them become no-ops (the metadata
     /// tracked by the client is unaffected).
     pub(crate) fn create_surface(&mut self, id: u16, width: u16, height: u16) {
-        if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+        if !Self::valid_surface_dimensions(width, height) {
             return;
         }
         let len = usize::from(width) * usize::from(height) * BYTES_PER_PIXEL;

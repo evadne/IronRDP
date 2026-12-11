@@ -336,6 +336,16 @@ pub enum NativeAvc420 {
     Cpu(DecodedFrame),
 }
 
+/// An independently retained decoded source picture for an externally owned surface.
+pub enum SurfaceFrame {
+    Native {
+        frame: Box<dyn core::any::Any + Send>,
+        width: u32,
+        height: u32,
+    },
+    Cpu(DecodedFrame),
+}
+
 /// Trait for H.264 (AVC) decoders
 ///
 /// Implement this trait to provide H.264 decode capability to the
@@ -363,6 +373,11 @@ pub enum NativeAvc420 {
 /// }
 /// ```
 pub trait H264Decoder: Send {
+    /// Decode one AVC420 picture for external composition, retaining the decoder's reference state.
+    fn decode_surface(&mut self, data: &[u8]) -> DecoderResult<SurfaceFrame> {
+        self.decode(data).map(SurfaceFrame::Cpu)
+    }
+
     /// Whether this decoder can accept a complete desktop seed for native AVC420.
     fn native_desktop(&self) -> bool {
         false

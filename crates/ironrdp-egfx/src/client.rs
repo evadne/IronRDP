@@ -153,7 +153,7 @@ pub struct CodecCapabilities {
 }
 
 impl CodecCapabilities {
-    fn from_capability_set(cap: &CapabilitySet) -> Self {
+    pub fn from_capability_set(cap: &CapabilitySet) -> Self {
         // Mirrors the server-side extraction logic
         match cap {
             CapabilitySet::V8 { flags } => Self {
@@ -250,6 +250,36 @@ pub struct BitmapUpdate {
 /// All methods have default no-op implementations so you only need
 /// to override the ones relevant to your use case.
 pub trait GraphicsPipelineHandler: Send {
+    /// Transfers surface ownership for the channel lifetime. The handler maintains the surfaces,
+    /// mappings and bitmap cache and must apply commands and decoded patches in callback order.
+    fn owns_surface_commands(&self) -> bool {
+        false
+    }
+
+    /// Receives an owned wire command. Pixel payloads for raw, Planar, Alpha and AVC420 remain
+    /// in their original representation. Frame acknowledgement follows successful fence admission.
+    fn on_surface_command(&mut self, _pdu: GfxPdu) -> PduResult<()> {
+        Err(pdu_other_err!("missing external surface command handler"))
+    }
+
+    /// Use the negotiated decoder for this AVC420 command. Its reference pictures survive a
+    /// change between AVC420 and AVC444 operations.
+    fn on_surface_avc420(
+        &mut self,
+        _pdu: crate::pdu::WireToSurface1Pdu,
+        _decoder: &mut dyn H264Decoder,
+    ) -> PduResult<()> {
+        Err(pdu_other_err!("missing external AVC420 handler"))
+    }
+
+    /// Receives a decoded region from ClearCodec, RemoteFX, Progressive or AVC444 reconstruction.
+    fn on_surface_patch(&mut self, _patch: BitmapUpdate) -> PduResult<()> {
+        Err(pdu_other_err!("missing external surface patch handler"))
+    }
+
+    /// A client-initiated channel reset discards all surfaces and cached tiles, unlike ResetGraphics.
+    fn on_surface_protocol_reset(&mut self) {}
+
     /// Returns the capability sets to advertise to the server
     ///
     /// The default advertises every version from 10.7 down to 10 with AVC444, then V8.1
@@ -518,6 +548,8 @@ pub struct GraphicsPipelineClient {
     rfx_tiles: RfxTileDecoder,
     /// Lifetime decode failures, used to throttle diagnostics.
     dropped_updates: u64,
+    external_surfaces: bool,
+    patch_delivery_error: Option<ironrdp_pdu::PduError>,
 
     decompressor: zgfx::Decompressor,
     decompressed_buffer: Vec<u8>,
@@ -556,6 +588,8 @@ impl GraphicsPipelineClient {
     /// rather than up front for a codec the session may never use.
     pub fn new(handler: Box<dyn GraphicsPipelineHandler>, h264_decoder: Option<Box<dyn H264Decoder>>) -> Self {
         Self {
+            external_surfaces: handler.owns_surface_commands(),
+            patch_delivery_error: None,
             handler,
             h264_decoder,
             avc444_frames: BTreeMap::new(),
@@ -594,7 +628,8 @@ impl GraphicsPipelineClient {
         self
     }
 
-    /// Keep the bitmap cache across sessions in `store` ([MS-RDPEGFX] [3.3.1.5]).
+    /// Keep the built-in compositor's bitmap cache across sessions in `store` ([MS-RDPEGFX] [3.3.1.5]).
+    /// With externally owned surfaces, the external handler owns the bitmap cache and no offer is sent.
     ///
     /// Once the server confirms capabilities, the client offers the stored entries in a
     /// `CacheImportOffer` and loads the ones the server accepts into the slots its
@@ -604,7 +639,9 @@ impl GraphicsPipelineClient {
     /// [3.3.1.5]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpegfx/1a2abd79-889c-4207-a1c3-c8c1e1d6f117
     #[must_use]
     pub fn with_persistent_cache(mut self, store: Box<dyn PersistentCacheStore>) -> Self {
-        self.persistent_cache = Some(store);
+        if !self.external_surfaces {
+            self.persistent_cache = Some(store);
+        }
         self
     }
 
@@ -661,6 +698,9 @@ impl GraphicsPipelineClient {
         }
         let pdu = GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(core::slice::from_ref(caps)));
         self.state = ClientState::Resetting;
+        if self.external_surfaces {
+            self.handler.on_surface_protocol_reset();
+        }
         self.surfaces.clear();
         // The compositor reset below drops their budget charge with everything else.
         self.avc444_frames.clear();
@@ -1006,6 +1046,9 @@ impl GraphicsPipelineClient {
         if self.state == ClientState::Resetting && !matches!(pdu, GfxPdu::CapabilitiesConfirm(_)) {
             return Ok(Vec::new());
         }
+        if self.external_surfaces {
+            return self.handle_external_pdu(pdu);
+        }
         let native_compatible = match &pdu {
             GfxPdu::StartFrame(_) | GfxPdu::EndFrame(_) => true,
             GfxPdu::WireToSurface1(wire) => {
@@ -1195,6 +1238,141 @@ impl GraphicsPipelineClient {
             other => {
                 self.handler.on_unhandled_pdu(&other);
                 Ok(vec![])
+            }
+        }
+    }
+
+    /// Surface PDUs are already owned after ZGFX de-enveloping. Keep only the geometry and codec
+    /// histories needed to decode future wire commands. The handler holds the authoritative pixels.
+    fn handle_external_pdu(&mut self, pdu: GfxPdu) -> PduResult<Vec<DvcMessage>> {
+        match pdu {
+            GfxPdu::CapabilitiesConfirm(confirm) => {
+                self.handle_capabilities_confirm(confirm.0)?;
+                // Persistent cache offers require a store of the external owner's pixels.
+                return Ok(Vec::new());
+            }
+            GfxPdu::ResetGraphics(ref reset) => self.handle_reset_graphics(reset.width, reset.height)?,
+            GfxPdu::CreateSurface(ref create) => {
+                if !Compositor::valid_surface_dimensions(create.width, create.height) {
+                    return Err(pdu_other_err!("invalid external graphics surface size"));
+                }
+                self.release_avc444_frame(create.surface_id);
+                self.surfaces.insert(
+                    create.surface_id,
+                    Surface {
+                        id: create.surface_id,
+                        width: create.width,
+                        height: create.height,
+                        pixel_format: create.pixel_format,
+                        is_mapped: false,
+                        output_origin_x: 0,
+                        output_origin_y: 0,
+                    },
+                );
+            }
+            GfxPdu::DeleteSurface(ref delete) => {
+                self.progressive_decoder.delete_surface(delete.surface_id);
+                self.release_avc444_frame(delete.surface_id);
+                self.surfaces.remove(&delete.surface_id);
+            }
+            GfxPdu::DeleteEncodingContext(ref delete) => {
+                self.progressive_decoder
+                    .delete_context(delete.surface_id, delete.codec_context_id);
+            }
+            GfxPdu::MapSurfaceToOutput(ref map) => {
+                self.remember_external_mapping(map.surface_id, Some((map.output_origin_x, map.output_origin_y)));
+            }
+            GfxPdu::MapSurfaceToScaledOutput(ref map) => {
+                self.remember_external_mapping(map.surface_id, Some((map.output_origin_x, map.output_origin_y)));
+            }
+            GfxPdu::MapSurfaceToWindow(ref map) => self.remember_external_mapping(map.surface_id, None),
+            GfxPdu::MapSurfaceToScaledWindow(ref map) => self.remember_external_mapping(map.surface_id, None),
+            GfxPdu::StartFrame(ref start) => {
+                self.current_frame_id = Some(start.frame_id);
+                self.progressive_decoder.begin_frame();
+            }
+            GfxPdu::EndFrame(ref end) => {
+                let id = end.frame_id;
+                self.handler.on_surface_command(pdu)?;
+                self.progressive_decoder.end_frame();
+                self.current_frame_id = None;
+                self.total_frames_decoded = self.total_frames_decoded.wrapping_add(1);
+                return Ok(self.acknowledge_frame(id));
+            }
+            GfxPdu::WireToSurface1(wire) => {
+                let rect = &wire.destination_rectangle;
+                let surface = self
+                    .surfaces
+                    .get(&wire.surface_id)
+                    .ok_or_else(|| pdu_other_err!("unknown graphics surface"))?;
+                if rect.left > rect.right
+                    || rect.top > rect.bottom
+                    || rect.right > surface.width
+                    || rect.bottom > surface.height
+                {
+                    return Err(pdu_other_err!("invalid external graphics rectangle"));
+                }
+                match wire.codec_id {
+                    Codec1Type::ClearCodec | Codec1Type::RemoteFx | Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
+                        self.handle_wire_to_surface1(wire)?;
+                        return self.patch_delivery_error.take().map_or(Ok(Vec::new()), Err);
+                    }
+                    Codec1Type::Avc420 => {
+                        let decoder = self
+                            .h264_decoder
+                            .as_deref_mut()
+                            .ok_or_else(|| pdu_other_err!("no AVC420 decoder"))?;
+                        self.handler.on_surface_avc420(wire, decoder)?;
+                        return Ok(Vec::new());
+                    }
+                    Codec1Type::Alpha | Codec1Type::Uncompressed | Codec1Type::Planar => {
+                        self.handler.on_surface_command(GfxPdu::WireToSurface1(wire))?;
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+            GfxPdu::WireToSurface2(wire) => {
+                self.handle_wire_to_surface2(wire)?;
+                return self.patch_delivery_error.take().map_or(Ok(Vec::new()), Err);
+            }
+            GfxPdu::SolidFill(_)
+            | GfxPdu::SurfaceToSurface(_)
+            | GfxPdu::SurfaceToCache(_)
+            | GfxPdu::CacheToSurface(_)
+            | GfxPdu::EvictCacheEntry(_) => {}
+            // Other PDUs are protocol controls or messages in the opposite direction.
+            _ => {
+                self.handler.on_unhandled_pdu(&pdu);
+                return Ok(Vec::new());
+            }
+        }
+        self.handler.on_surface_command(pdu)?;
+        Ok(Vec::new())
+    }
+
+    fn deliver_region(
+        external: bool,
+        handler: &mut dyn GraphicsPipelineHandler,
+        compositor: &mut Compositor,
+        error: &mut Option<ironrdp_pdu::PduError>,
+        update: BitmapUpdate,
+    ) {
+        if external {
+            if error.is_none() {
+                *error = handler.on_surface_patch(update).err();
+            }
+        } else {
+            compositor.apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
+            handler.on_bitmap_updated(&update);
+        }
+    }
+
+    fn remember_external_mapping(&mut self, id: u16, origin: Option<(u32, u32)>) {
+        if let Some(surface) = self.surfaces.get_mut(&id) {
+            surface.is_mapped = true;
+            if let Some((x, y)) = origin {
+                surface.output_origin_x = x;
+                surface.output_origin_y = y;
             }
         }
     }
@@ -1522,9 +1700,13 @@ impl GraphicsPipelineClient {
                     width,
                     height,
                 };
-                self.compositor
-                    .apply_bitmap(update.surface_id, &update.destination_rectangle, &update.data);
-                self.handler.on_bitmap_updated(&update);
+                Self::deliver_region(
+                    self.external_surfaces,
+                    &mut *self.handler,
+                    &mut self.compositor,
+                    &mut self.patch_delivery_error,
+                    update,
+                );
             };
 
             if tile.update_rectangles.len() == 1 && tile.update_rectangles[0] == tile_rectangle {
@@ -1835,10 +2017,13 @@ impl GraphicsPipelineClient {
         let frame = match self.avc444_frames.entry(surface_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                if !self
-                    .compositor
-                    .reserve_for_surface(surface_id, Yuv444Frame::allocation_size(width, height))
-                {
+                let bytes = Yuv444Frame::allocation_size(width, height);
+                let reserved = if self.external_surfaces {
+                    self.compositor.charge(bytes)
+                } else {
+                    self.compositor.reserve_for_surface(surface_id, bytes)
+                };
+                if !reserved {
                     return Err(pdu_other_err!("AVC444 picture exceeds the compositor budget"));
                 }
                 entry.insert(Yuv444Frame::new(width, height))
@@ -1877,9 +2062,13 @@ impl GraphicsPipelineClient {
                 height: clipped.bottom - clipped.top,
                 destination_rectangle: clipped,
             };
-            self.compositor
-                .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
-            self.handler.on_bitmap_updated(&update);
+            Self::deliver_region(
+                self.external_surfaces,
+                &mut *self.handler,
+                &mut self.compositor,
+                &mut self.patch_delivery_error,
+                update,
+            );
         }
         Ok(())
     }
@@ -1901,7 +2090,7 @@ impl GraphicsPipelineClient {
             .map_err(|e| pdu_other_err!("ClearCodec decode", source: e))?;
 
         // ClearCodec outputs BGRA; convert to RGBA for the uniform BitmapUpdate format
-        let rgba = convert_bgra_to_rgba(&bgra);
+        let rgba = convert_bgra_to_rgba(bgra);
 
         let update = BitmapUpdate {
             surface_id,
@@ -1912,8 +2101,13 @@ impl GraphicsPipelineClient {
             height: dest_height,
         };
 
-        self.compositor.apply_bitmap(surface_id, dest_rect, &update.data);
-        self.handler.on_bitmap_updated(&update);
+        Self::deliver_region(
+            self.external_surfaces,
+            &mut *self.handler,
+            &mut self.compositor,
+            &mut self.patch_delivery_error,
+            update,
+        );
         Ok(())
     }
 
@@ -2105,9 +2299,13 @@ impl GraphicsPipelineClient {
                         codec_id: Codec1Type::RemoteFx,
                         data: copy_frame_region(pixels, tile_size, &local),
                     };
-                    self.compositor
-                        .apply_bitmap(surface_id, &update.destination_rectangle, &update.data);
-                    self.handler.on_bitmap_updated(&update);
+                    Self::deliver_region(
+                        self.external_surfaces,
+                        &mut *self.handler,
+                        &mut self.compositor,
+                        &mut self.patch_delivery_error,
+                        update,
+                    );
                 }
             }
         }
@@ -2345,7 +2543,6 @@ impl GraphicsPipelineClient {
         self.handler.on_bitmap_updated(&update);
     }
 
-    #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
     fn handle_end_frame(&mut self, frame_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.total_frames_decoded = self.total_frames_decoded.wrapping_add(1);
         self.current_frame_id = None;
@@ -2410,6 +2607,11 @@ impl GraphicsPipelineClient {
             }
         }
 
+        Ok(self.acknowledge_frame(frame_id))
+    }
+
+    #[expect(clippy::as_conversions, reason = "Box<GfxPdu> to Box<dyn DvcEncode> coercion")]
+    fn acknowledge_frame(&mut self, frame_id: u32) -> Vec<DvcMessage> {
         self.handler.on_frame_complete(frame_id);
 
         // Per [3.3.5.12]: client MUST send FrameAcknowledge after EndFrame.
@@ -2422,7 +2624,7 @@ impl GraphicsPipelineClient {
         });
 
         trace!(frame_id, "Sending FrameAcknowledge");
-        Ok(vec![Box::new(ack) as DvcMessage])
+        vec![Box::new(ack) as DvcMessage]
     }
 }
 
@@ -2514,13 +2716,15 @@ fn bitmap_cache_limits(caps: &CodecCapabilities) -> (u16, usize) {
 // ============================================================================
 
 /// Converts ClearCodec's BGRA8888 to the RGBA8888 used by `BitmapUpdate`.
-fn convert_bgra_to_rgba(src: &[u8]) -> Vec<u8> {
-    debug_assert!(src.len().is_multiple_of(4), "BGRA input length not aligned to 4 bytes");
-    let mut dst = Vec::with_capacity(src.len());
-    for pixel in src.chunks_exact(4) {
-        dst.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+fn convert_bgra_to_rgba(mut pixels: Vec<u8>) -> Vec<u8> {
+    debug_assert!(
+        pixels.len().is_multiple_of(4),
+        "BGRA input length not aligned to 4 bytes"
+    );
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
-    dst
+    pixels
 }
 
 /// Convert uncompressed 32bpp little-endian pixels to RGBA8888
@@ -2641,6 +2845,90 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn external_surface_handoff_moves_wire_and_orders_decoded_regions_before_ack() {
+        enum Event {
+            Command(GfxPdu),
+            Patch(BitmapUpdate),
+        }
+        struct Handler(Arc<Mutex<Vec<Event>>>);
+        impl GraphicsPipelineHandler for Handler {
+            fn owns_surface_commands(&self) -> bool {
+                true
+            }
+            fn on_surface_command(&mut self, pdu: GfxPdu) -> PduResult<()> {
+                if matches!(&pdu, GfxPdu::EndFrame(end) if end.frame_id == 2) {
+                    return Err(pdu_other_err!("consumer rejected fence"));
+                }
+                self.0.lock().unwrap().push(Event::Command(pdu));
+                Ok(())
+            }
+            fn on_surface_patch(&mut self, update: BitmapUpdate) -> PduResult<()> {
+                self.0.lock().unwrap().push(Event::Patch(update));
+                Ok(())
+            }
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut client = GraphicsPipelineClient::new(Box::new(Handler(events.clone())), None);
+        let area = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+        };
+        client
+            .handle_pdu(GfxPdu::CreateSurface(crate::pdu::CreateSurfacePdu {
+                surface_id: 1,
+                width: 1,
+                height: 1,
+                pixel_format: PixelFormat::XRgb,
+            }))
+            .unwrap();
+        // The built-in compositor never allocated a second copy of this surface.
+        assert!(!client.compositor.reserve_for_surface(1, 0));
+        start_frame(&mut client, 1);
+        let raw = vec![7, 8, 9, 255];
+        let raw_ptr = raw.as_ptr();
+        let clear = ironrdp_graphics::clearcodec::ClearCodecEncoder::new().encode(&[3, 2, 1, 255], 1, 1);
+        for (codec_id, bitmap_data) in [(Codec1Type::Uncompressed, raw), (Codec1Type::ClearCodec, clear)] {
+            client
+                .handle_pdu(GfxPdu::WireToSurface1(crate::pdu::WireToSurface1Pdu {
+                    surface_id: 1,
+                    codec_id,
+                    pixel_format: PixelFormat::XRgb,
+                    destination_rectangle: area.clone(),
+                    bitmap_data,
+                }))
+                .unwrap();
+        }
+        let responses = client
+            .handle_pdu(GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id: 1 }))
+            .unwrap();
+        assert_eq!(responses.len(), 1);
+        let events = events.lock().unwrap();
+        let [
+            Event::Command(GfxPdu::CreateSurface(_)),
+            Event::Command(GfxPdu::StartFrame(_)),
+            Event::Command(GfxPdu::WireToSurface1(raw)),
+            Event::Patch(clear),
+            Event::Command(GfxPdu::EndFrame(_)),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected surface command order");
+        };
+        assert_eq!(raw.bitmap_data.as_ptr(), raw_ptr);
+        assert_eq!(clear.data, [1, 2, 3, 255]);
+        assert!(client.drain_output().is_empty());
+        drop(events);
+        start_frame(&mut client, 2);
+        assert!(
+            client
+                .handle_pdu(GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id: 2 }))
+                .is_err()
+        );
+        assert_eq!(client.total_frames_decoded, 1);
+    }
 
     struct TestHandler;
     impl GraphicsPipelineHandler for TestHandler {
@@ -3046,7 +3334,7 @@ mod tests {
             0xFF, 0x00, 0x00, 0xCC, // B=255, G=0, R=0, A=204 (blue)
             0x00, 0xFF, 0x00, 0x80, // B=0, G=255, R=0, A=128 (green)
         ];
-        let rgba = convert_bgra_to_rgba(&bgra);
+        let rgba = convert_bgra_to_rgba(bgra.to_vec());
         // Expected: [R, G, B, A] per pixel
         assert_eq!(
             rgba,
@@ -3398,12 +3686,20 @@ mod tests {
         let commands = [
             GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id: u32::MAX }),
             GfxPdu::StartFrame(crate::pdu::StartFramePdu {
-                timestamp: crate::pdu::Timestamp { milliseconds: 0, seconds: 0, minutes: 0, hours: 0 },
+                timestamp: crate::pdu::Timestamp {
+                    milliseconds: 0,
+                    seconds: 0,
+                    minutes: 0,
+                    hours: 0,
+                },
                 frame_id: 0,
             }),
             GfxPdu::EndFrame(crate::pdu::EndFramePdu { frame_id: 0 }),
         ];
-        let bytes: Vec<_> = commands.iter().flat_map(|pdu| ironrdp_core::encode_vec(pdu).unwrap()).collect();
+        let bytes: Vec<_> = commands
+            .iter()
+            .flat_map(|pdu| ironrdp_core::encode_vec(pdu).unwrap())
+            .collect();
         let responses = client.process(0, &zgfx::wrap_uncompressed(&bytes)).unwrap();
         assert_eq!(responses.len(), 2);
         for (response, frame_id) in responses.iter().zip([u32::MAX, 0]) {
@@ -3423,11 +3719,8 @@ mod tests {
     fn unmatched_delimiters_leave_native_identity_absent_and_preserve_the_picture() {
         let mut client = GraphicsPipelineClient::new(Box::new(TestHandler), Some(Box::new(SnapshotDecoder::default())));
         client.native_owner = Some(1);
-        for (start, end, expected, generation) in [
-            (None, 9, None, 1),
-            (Some(9), 10, None, 2),
-            (Some(0), 0, Some(0), 3),
-        ] {
+        for (start, end, expected, generation) in [(None, 9, None, 1), (Some(9), 10, None, 2), (Some(0), 0, Some(0), 3)]
+        {
             if let Some(start) = start {
                 start_frame(&mut client, start);
             }
