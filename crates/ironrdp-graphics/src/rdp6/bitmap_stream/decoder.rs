@@ -338,13 +338,26 @@ impl BitmapStreamDecoder {
         image_width: usize,
         image_height: usize,
     ) -> Result<Option<[&'a [u8]; 3]>, BitmapDecodeError> {
+        Self::decode_rgb_planes_with_buffer(bitmap_data, image_width, image_height, &mut self.planes_buffer)
+    }
+
+    /// Borrows RGB planes from the input for raw streams or from caller-owned storage for RLE streams.
+    /// In the latter case storage holds exactly the red, green and blue planes in that order.
+    /// Each plane occupies `image_width * image_height` bytes in wire row order.
+    /// A caller can retain that storage across multiple output bands without inflating another time.
+    pub fn decode_rgb_planes_with_buffer<'a>(
+        bitmap_data: &'a [u8],
+        image_width: usize,
+        image_height: usize,
+        storage: &'a mut Vec<u8>,
+    ) -> Result<Option<[&'a [u8]; 3]>, BitmapDecodeError> {
         let bitmap = decode::<BitmapStreamPdu<'_>>(bitmap_data)?;
         if !matches!(bitmap.header.color_plane_definition, ColorPlaneDefinition::Argb) {
             return Ok(None);
         }
 
         let decoder = BitmapStreamDecoderImpl::init(bitmap, image_width, image_height)?;
-        let planes = decoder.decompress_planes(&mut self.planes_buffer)?;
+        let planes = decoder.decompress_planes(storage)?;
         Ok(Some(decoder.rgb_planes(planes)))
     }
 

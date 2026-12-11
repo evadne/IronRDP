@@ -70,3 +70,15 @@ fn rle_body_one_byte_below_minimum_size_is_rejected(
 
     assert!(matches!(result, Err(BitmapDecodeError::InvalidUncompressedDataSize)));
 }
+
+#[test]
+fn rle_colour_planes_remain_in_caller_storage_after_decoding() {
+    // One literal per plane, preceded by an equally encoded alpha plane.
+    let stream = [0x10, 0x10, 0xff, 0x10, 11, 0x10, 23, 0x10, 47];
+    let mut storage = Vec::new();
+    let planes = BitmapStreamDecoder::decode_rgb_planes_with_buffer(&stream, 1, 1, &mut storage)
+        .expect("complete bitmap")
+        .expect("ARGB planes");
+    assert_eq!(planes, [[11].as_slice(), &[23], &[47]]);
+    assert_eq!(storage, [11, 23, 47]);
+}
