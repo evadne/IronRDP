@@ -287,7 +287,8 @@ impl ActiveStage {
         )
     }
 
-    /// Offer each classic bitmap batch in wire order before allocating raster output.
+    /// Offer classic writes and client-rendered pointer changes in wire order before allocating raster output.
+    /// The receiver maintains the client-rendered pointer cache until reactivation.
     /// The receiver must admit the entire batch or restore the ordinary desktop before returning `Rasterise`.
     /// After a raster write, remaining writes in the same fast-path PDU use the ordinary desktop so a command
     /// cannot overtake the raster damage returned to the caller at the end of the PDU.
@@ -411,7 +412,20 @@ impl ActiveStage {
                             }
                         }
                         x224::ProcessorOutput::PointerUpdate(data) => {
-                            let updates = process_slow_path_pointer(&mut self.fast_path_processor, image, &data)?;
+                            let mut src = ReadCursor::new(&data);
+                            let pointer = slow_path::decode_slow_path_pointer(&mut src).map_err(SessionError::decode)?;
+                            let updates = self.fast_path_processor.process_pointer_write(
+                                image,
+                                pointer,
+                                delivery,
+                                &mut |image, write| {
+                                    desktop_base(
+                                        self.x224_processor.get_svc_processor_mut::<DrdynvcClient>(),
+                                        image,
+                                        write,
+                                    )
+                                },
+                            )?;
                             processor_updates.extend(updates.into_iter().map(ReceivedUpdate::from));
                         }
                         other => {
@@ -1381,16 +1395,6 @@ fn validate_windowing_orders_support(
     ))
 }
 
-/// Parse and process a slow-path pointer update through the shared pointer pipeline.
-fn process_slow_path_pointer(
-    fast_path_processor: &mut fast_path::Processor,
-    image: &mut DecodedImage,
-    data: &[u8],
-) -> SessionResult<Vec<UpdateKind>> {
-    let mut src = ReadCursor::new(data);
-    let pointer = slow_path::decode_slow_path_pointer(&mut src).map_err(SessionError::decode)?;
-    fast_path_processor.process_pointer_update(image, pointer)
-}
 
 /// What [`composite_graphics_pipeline`] did to the image.
 #[derive(Debug)]

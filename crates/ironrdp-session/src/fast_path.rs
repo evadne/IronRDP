@@ -184,6 +184,12 @@ pub enum ClassicDesktopWrite<'a, 'wire> {
         destination: InclusiveRectangle,
         frame: &'a rfx::FrameTiles<'wire>,
     },
+    /// The external renderer owns the pointer cache and consumes every pointer change
+    /// in order with desktop writes. Indexed shapes use the palette at definition time.
+    Pointer {
+        update: PointerUpdateData<'wire>,
+        palette: &'a [[u8; 3]; 256],
+    },
     /// A surface write, invalid bitmap geometry, or software pointer composition requires the ordinary raster.
     Raster,
 }
@@ -487,7 +493,7 @@ impl Processor {
                 processor_updates.push(update);
             }
             Ok(FastPathUpdate::Pointer(update)) => {
-                let updates = self.process_pointer_update(image, update)?;
+                let updates = self.process_pointer_write(image, update, delivery, prepare)?;
                 processor_updates.extend(updates.into_iter().map(ReceivedUpdate::from));
             }
             Ok(FastPathUpdate::Palette(palette_data)) => {
@@ -846,6 +852,27 @@ impl Processor {
             kind: bounds.map_or(UpdateKind::None, UpdateKind::Region),
             bitmap_damage,
         })
+    }
+
+    pub(crate) fn process_pointer_write(
+        &mut self,
+        image: &mut DecodedImage,
+        update: PointerUpdateData<'_>,
+        delivery: BitmapDelivery,
+        prepare: &mut impl FnMut(&mut DecodedImage, ClassicDesktopWrite<'_, '_>) -> SessionResult<ClassicDesktopDisposition>,
+    ) -> SessionResult<Vec<UpdateKind>> {
+        if delivery == BitmapDelivery::Commands && self.enable_server_pointer && !self.pointer_software_rendering {
+            prepare(
+                image,
+                ClassicDesktopWrite::Pointer {
+                    update,
+                    palette: self.palette.colors(),
+                },
+            )?
+            .require_consumed()?;
+            return Ok(Vec::new());
+        }
+        self.process_pointer_update(image, update)
     }
 
     /// Process a pointer update, shared between fast-path and slow-path pipelines.
