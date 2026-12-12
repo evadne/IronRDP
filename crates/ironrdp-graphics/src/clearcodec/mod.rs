@@ -9,6 +9,7 @@ mod nscodec;
 mod vbar_cache;
 
 pub use self::glyph_cache::{GLYPH_CACHE_SIZE, GlyphCache, GlyphEntry};
+pub use self::nscodec::NsCodecPlanes;
 pub use self::vbar_cache::{FullVBar, ShortVBar, VBarCache};
 
 /// Glyph cache size as u16 for index arithmetic. GLYPH_CACHE_SIZE=4000 fits in u16.
@@ -46,6 +47,18 @@ impl ClearCodecDecoder {
     /// `0xFF` unconditionally. Callers that need to preserve alpha across the
     /// network must transport it separately.
     pub fn decode(&mut self, data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
+        self.decode_with(data, width, height, &mut nscodec::write_bgra)
+    }
+
+    /// Decode a ClearCodec stream with a caller-supplied AYCoCg to BGRA conversion.
+    /// Each converted NSCodec subregion participates in compositing and glyph caching.
+    pub fn decode_with(
+        &mut self,
+        data: &[u8],
+        width: u16,
+        height: u16,
+        convert: &mut dyn FnMut(NsCodecPlanes<'_>, &mut [u8]),
+    ) -> DecodeResult<Vec<u8>> {
         let mut src = ReadCursor::new(data);
         let stream = ClearCodecBitmapStream::decode(&mut src)?;
 
@@ -123,7 +136,7 @@ impl ClearCodecDecoder {
         let mut output = vec![0u8; pixel_count * 4];
 
         if let Some(ref composite) = stream.composite {
-            self.decode_composite(composite, &mut output, width, height)?;
+            self.decode_composite(composite, &mut output, width, convert)?;
         }
 
         // Store in glyph cache if applicable (area <= 1024 pixels)
@@ -150,7 +163,7 @@ impl ClearCodecDecoder {
         composite: &CompositePayload<'_>,
         output: &mut [u8],
         width: u16,
-        _height: u16,
+        convert: &mut dyn FnMut(NsCodecPlanes<'_>, &mut [u8]),
     ) -> DecodeResult<()> {
         let w = usize::from(width);
 
@@ -218,7 +231,7 @@ impl ClearCodecDecoder {
         if !composite.subcodec_data.is_empty() {
             let subcodecs = decode_subcodec_layer(composite.subcodec_data)?;
             for sub in &subcodecs {
-                Self::decode_subcodec_region(sub, output, width)?;
+                Self::decode_subcodec_region(sub, output, width, convert)?;
             }
         }
 
@@ -283,6 +296,7 @@ impl ClearCodecDecoder {
         sub: &ironrdp_pdu::codecs::clearcodec::Subcodec<'_>,
         output: &mut [u8],
         surface_width: u16,
+        convert: &mut dyn FnMut(NsCodecPlanes<'_>, &mut [u8]),
     ) -> DecodeResult<()> {
         let sw = usize::from(surface_width);
         let sh = output.len() / (sw * 4).max(1);
@@ -379,7 +393,7 @@ impl ClearCodecDecoder {
                 }
             }
             SubcodecId::NsCodec => {
-                let pixels = nscodec::decode(sub.bitmap_data, sub.width, sub.height)?;
+                let pixels = nscodec::decode_with(sub.bitmap_data, sub.width, sub.height, convert)?;
                 let w = usize::from(sub.width);
                 let h = usize::from(sub.height);
 

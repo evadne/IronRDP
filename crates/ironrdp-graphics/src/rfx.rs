@@ -155,6 +155,20 @@ impl TileDecoder {
         quants: &[Quant],
         entropy_algorithm: EntropyAlgorithm,
     ) -> Result<&[u8], RfxDecodeError> {
+        self.decode_planes(tile, quants, entropy_algorithm)?;
+        let planes = Self::as_planes(&self.ycbcr);
+        color_conversion::ycbcr_to_rgba(planes, &mut self.output).map_err(RfxDecodeError::ColorConversion)?;
+        Ok(&self.output)
+    }
+
+    /// Decode one 64x64 tile without converting the inverse DWT samples to RGB.
+    /// This leaves the last RGBA output unchanged.
+    pub fn decode_planes(
+        &mut self,
+        tile: &Tile<'_>,
+        quants: &[Quant],
+        entropy_algorithm: EntropyAlgorithm,
+    ) -> Result<YCbCrBuffer<'_>, RfxDecodeError> {
         let quant = |index: u8| {
             quants.get(usize::from(index)).ok_or(RfxDecodeError::InvalidQuantIndex {
                 index,
@@ -174,14 +188,20 @@ impl TileDecoder {
             dwt::decode(output, &mut self.temp);
         }
 
-        let ycbcr = YCbCrBuffer {
-            y: &self.ycbcr[0],
-            cb: &self.ycbcr[1],
-            cr: &self.ycbcr[2],
-        };
-        color_conversion::ycbcr_to_rgba(ycbcr, &mut self.output).map_err(RfxDecodeError::ColorConversion)?;
+        Ok(self.planes())
+    }
 
-        Ok(&self.output)
+    /// Borrow the signed YCbCr planes after a successful tile decode.
+    pub fn planes(&self) -> YCbCrBuffer<'_> {
+        Self::as_planes(&self.ycbcr)
+    }
+
+    fn as_planes(components: &[Vec<i16>; 3]) -> YCbCrBuffer<'_> {
+        YCbCrBuffer {
+            y: &components[0],
+            cb: &components[1],
+            cr: &components[2],
+        }
     }
 }
 

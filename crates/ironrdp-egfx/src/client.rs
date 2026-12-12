@@ -97,6 +97,125 @@ use crate::pdu::{
 /// the same bound the RemoteFX Progressive path applies.
 const MAX_RFX_CLIPPING_WORK: usize = 1 << 20;
 
+/// A visible RemoteFX tile and its disjoint, surface-relative clips.
+pub struct VisibleRemoteFxTile<'a> {
+    pub encoded: &'a ironrdp_pdu::codecs::rfx::Tile<'a>,
+    pub set: &'a ironrdp_pdu::codecs::rfx::TileSetPdu<'a>,
+    pub left: u16,
+    pub top: u16,
+    pub visible: Vec<InclusiveRectangle>,
+}
+
+/// Visit only the tiles that contribute to the destination, in message order.
+/// Each tile is still encoded so the consumer can select a pixel format.
+pub fn visit_remotefx_tiles(
+    message: &rfx::Message<'_>,
+    dest_rect: &ExclusiveRectangle,
+    surface_width: u16,
+    surface_height: u16,
+    visit: &mut dyn FnMut(VisibleRemoteFxTile<'_>) -> PduResult<()>,
+) -> PduResult<()> {
+    // Nothing is painted outside the command destination or the surface.
+    let bound_right = u32::from(dest_rect.right.min(surface_width));
+    let bound_bottom = u32::from(dest_rect.bottom.min(surface_height));
+    let clip = |left: u32, top: u32, width: u32, height: u32| {
+        let right = left.saturating_add(width).min(bound_right);
+        let bottom = top.saturating_add(height).min(bound_bottom);
+        // INVARIANT: `left < right <= bound_right` and `top < bottom <= bound_bottom`, and both
+        // bounds are `u16` values, so every edge fits a `u16` and `right - 1`, `bottom - 1`
+        // cannot underflow.
+        (left < right && top < bottom).then(|| InclusiveRectangle {
+            left: u16::try_from(left).expect("left < right fits u16"),
+            top: u16::try_from(top).expect("top < bottom fits u16"),
+            right: u16::try_from(right - 1).expect("right is at most a u16 bound"),
+            bottom: u16::try_from(bottom - 1).expect("bottom is at most a u16 bound"),
+        })
+    };
+
+    let origin_x = u32::from(dest_rect.left);
+    let origin_y = u32::from(dest_rect.top);
+
+    // Each frame's region is normalized into disjoint rectangles, so a pixel covered by several
+    // (or repeated) region rectangles is painted once, and each tile is intersected with the
+    // normalized region. Both steps scan the region, so their cost is charged against one
+    // bound, all of it before the first tile is decoded.
+    let mut work = 0usize;
+    let mut charge = |units: usize| {
+        work = work.saturating_add(units);
+        if MAX_RFX_CLIPPING_WORK < work {
+            Err(pdu_other_err!("RemoteFX message needs too much region clipping work"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut regions = Vec::with_capacity(message.frames.len());
+    for frame in &message.frames {
+        let mut region = Region::new();
+        let rectangles: Vec<InclusiveRectangle> = if frame.rectangles.is_empty() {
+            // A region without rectangles makes the whole frame valid (MS-RDPRFX 2.2.2.3.3);
+            // in EGFX the frame is the destination.
+            clip(origin_x, origin_y, u32::MAX, u32::MAX).into_iter().collect()
+        } else {
+            frame
+                .rectangles
+                .iter()
+                .filter_map(|r| {
+                    clip(
+                        origin_x + u32::from(r.x),
+                        origin_y + u32::from(r.y),
+                        u32::from(r.width),
+                        u32::from(r.height),
+                    )
+                })
+                .collect()
+        };
+        for rectangle in rectangles {
+            charge(region.rectangles.len().saturating_add(1))?;
+            region.union_rectangle(rectangle);
+        }
+        charge(
+            frame
+                .tile_set
+                .tiles
+                .len()
+                .saturating_mul(region.rectangles.len().max(1)),
+        )?;
+        regions.push(region);
+    }
+
+    let tile_size = u32::from(rfx::TILE_SIZE);
+    for (frame, region) in message.frames.iter().zip(&regions) {
+        let tile_set = &frame.tile_set;
+        // A tile position listed twice in one tileset is decoded once: the last occurrence is
+        // the one that would remain painted.
+        let mut seen = BTreeSet::new();
+        for tile in tile_set.tiles.iter().rev() {
+            if !seen.insert((tile.x, tile.y)) {
+                continue;
+            }
+            let tile_left = origin_x + u32::from(tile.x) * tile_size;
+            let tile_top = origin_y + u32::from(tile.y) * tile_size;
+            let Some(tile_rect) = clip(tile_left, tile_top, tile_size, tile_size) else {
+                continue;
+            };
+            let visible = region.intersect_rectangle(&tile_rect).rectangles;
+            if visible.is_empty() {
+                continue;
+            }
+
+            visit(VisibleRemoteFxTile {
+                encoded: tile,
+                set: tile_set,
+                left: tile_rect.left,
+                top: tile_rect.top,
+                visible,
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Max capacity to keep for decompressed buffer when cleared.
 const MAX_DECOMPRESSED_BUFFER_CAPACITY: usize = 16384; // 16 KiB
 
@@ -2179,138 +2298,46 @@ impl GraphicsPipelineClient {
         let Some((surface_width, surface_height)) = self.surfaces.get(&surface_id).map(|s| (s.width, s.height)) else {
             return Ok(());
         };
-        // Nothing is painted outside the command destination or the surface.
-        let bound_right = u32::from(dest_rect.right.min(surface_width));
-        let bound_bottom = u32::from(dest_rect.bottom.min(surface_height));
-        let clip = |left: u32, top: u32, width: u32, height: u32| {
-            let right = left.saturating_add(width).min(bound_right);
-            let bottom = top.saturating_add(height).min(bound_bottom);
-            // INVARIANT: `left < right <= bound_right` and `top < bottom <= bound_bottom`, and both
-            // bounds are `u16` values, so every edge fits a `u16` and `right - 1`, `bottom - 1`
-            // cannot underflow.
-            (left < right && top < bottom).then(|| InclusiveRectangle {
-                left: u16::try_from(left).expect("left < right fits u16"),
-                top: u16::try_from(top).expect("top < bottom fits u16"),
-                right: u16::try_from(right - 1).expect("right is at most a u16 bound"),
-                bottom: u16::try_from(bottom - 1).expect("bottom is at most a u16 bound"),
-            })
-        };
+        visit_remotefx_tiles(&message, dest_rect, surface_width, surface_height, &mut |tile| {
+            let pixels = self
+                .rfx_tiles
+                .decode(tile.encoded, &tile.set.quants, tile.set.entropy_algorithm)
+                .map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
 
-        let origin_x = u32::from(dest_rect.left);
-        let origin_y = u32::from(dest_rect.top);
-
-        // Each frame's region is normalized into disjoint rectangles, so a pixel covered by several
-        // (or repeated) region rectangles is painted once, and each tile is intersected with the
-        // normalized region. Both steps scan the region, so their cost is charged against one
-        // bound, all of it before the first tile is decoded.
-        let mut work = 0usize;
-        let mut charge = |units: usize| {
-            work = work.saturating_add(units);
-            if MAX_RFX_CLIPPING_WORK < work {
-                Err(pdu_other_err!("RemoteFX message needs too much region clipping work"))
-            } else {
-                Ok(())
-            }
-        };
-        let mut regions = Vec::with_capacity(message.frames.len());
-        for frame in &message.frames {
-            let mut region = Region::new();
-            let rectangles: Vec<InclusiveRectangle> = if frame.rectangles.is_empty() {
-                // A region without rectangles makes the whole frame valid (MS-RDPRFX 2.2.2.3.3);
-                // in EGFX the frame is the destination.
-                clip(origin_x, origin_y, u32::MAX, u32::MAX).into_iter().collect()
-            } else {
-                frame
-                    .rectangles
-                    .iter()
-                    .filter_map(|r| {
-                        clip(
-                            origin_x + u32::from(r.x),
-                            origin_y + u32::from(r.y),
-                            u32::from(r.width),
-                            u32::from(r.height),
-                        )
-                    })
-                    .collect()
-            };
-            for rectangle in rectangles {
-                charge(region.rectangles.len().saturating_add(1))?;
-                region.union_rectangle(rectangle);
-            }
-            charge(
-                frame
-                    .tile_set
-                    .tiles
-                    .len()
-                    .saturating_mul(region.rectangles.len().max(1)),
-            )?;
-            regions.push(region);
-        }
-
-        let tile_size = u32::from(rfx::TILE_SIZE);
-        for (frame, region) in message.frames.iter().zip(&regions) {
-            let tile_set = &frame.tile_set;
-            // A tile position listed twice in one tileset is decoded once: the last occurrence is
-            // the one that would remain painted.
-            let mut seen = BTreeSet::new();
-            for tile in tile_set.tiles.iter().rev() {
-                if !seen.insert((tile.x, tile.y)) {
-                    continue;
-                }
-                let tile_left = origin_x + u32::from(tile.x) * tile_size;
-                let tile_top = origin_y + u32::from(tile.y) * tile_size;
-                let Some(tile_rect) = clip(tile_left, tile_top, tile_size, tile_size) else {
-                    continue;
+            for rectangle in tile.visible {
+                let destination_rectangle = ExclusiveRectangle {
+                    left: rectangle.left,
+                    top: rectangle.top,
+                    right: rectangle.right + 1,
+                    bottom: rectangle.bottom + 1,
                 };
-                let visible = region.intersect_rectangle(&tile_rect).rectangles;
-                if visible.is_empty() {
-                    continue;
-                }
-
-                let pixels = self
-                    .rfx_tiles
-                    .decode(tile, &tile_set.quants, tile_set.entropy_algorithm)
-                    .map_err(|e| pdu_other_err!("RemoteFX tile decode", source: e))?;
-
-                for rectangle in visible {
-                    let destination_rectangle = ExclusiveRectangle {
-                        left: rectangle.left,
-                        top: rectangle.top,
-                        right: rectangle.right + 1,
-                        bottom: rectangle.bottom + 1,
-                    };
-                    // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
-                    // at least the tile origin and at most 64 past it: the subtractions cannot
-                    // underflow and the results fit a `u16`.
-                    let local_edge = |edge: u16, origin: u32| {
-                        u16::try_from(u32::from(edge) - origin).expect("tile-local edge is at most 64")
-                    };
-                    let local = ExclusiveRectangle {
-                        left: local_edge(destination_rectangle.left, tile_left),
-                        top: local_edge(destination_rectangle.top, tile_top),
-                        right: local_edge(destination_rectangle.right, tile_left),
-                        bottom: local_edge(destination_rectangle.bottom, tile_top),
-                    };
-                    let update = BitmapUpdate {
-                        surface_id,
-                        width: destination_rectangle.right - destination_rectangle.left,
-                        height: destination_rectangle.bottom - destination_rectangle.top,
-                        destination_rectangle,
-                        codec_id: Codec1Type::RemoteFx,
-                        data: copy_frame_region(pixels, tile_size, &local),
-                    };
-                    Self::deliver_region(
-                        self.external_surfaces,
-                        &mut *self.handler,
-                        &mut self.compositor,
-                        &mut self.patch_delivery_error,
-                        update,
-                    );
-                }
+                // INVARIANT: `destination_rectangle` lies within the 64x64 tile, so each edge is
+                // at least the tile origin and at most 64 past it: the subtractions cannot
+                // underflow and the results fit a `u16`.
+                let local = ExclusiveRectangle {
+                    left: destination_rectangle.left - tile.left,
+                    top: destination_rectangle.top - tile.top,
+                    right: destination_rectangle.right - tile.left,
+                    bottom: destination_rectangle.bottom - tile.top,
+                };
+                let update = BitmapUpdate {
+                    surface_id,
+                    width: destination_rectangle.right - destination_rectangle.left,
+                    height: destination_rectangle.bottom - destination_rectangle.top,
+                    destination_rectangle,
+                    codec_id: Codec1Type::RemoteFx,
+                    data: copy_frame_region(pixels, u32::from(rfx::TILE_SIZE), &local),
+                };
+                Self::deliver_region(
+                    self.external_surfaces,
+                    &mut *self.handler,
+                    &mut self.compositor,
+                    &mut self.patch_delivery_error,
+                    update,
+                );
             }
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Decode an Alpha codec (`RDPGFX_CODECID_ALPHA`, 0x000C) command into the surface alpha

@@ -1005,10 +1005,20 @@ impl TileState {
     /// # Panics
     ///
     /// Panics if `pixels` has fewer than 64 * 64 * 4 = 16384 bytes.
-    #[expect(clippy::similar_names, reason = "y/cb/cr are standard YCbCr component names")]
     pub fn reconstruct_to_rgba(&self, pixels: &mut [u8]) {
         assert!(pixels.len() >= 64 * 64 * 4, "pixel buffer too small");
 
+        self.with_planes(&mut |planes| {
+            for (pixel, sample) in pixels.chunks_exact_mut(4).zip(planes) {
+                let [r, g, b] = ycbcr_to_rgb(sample.y, sample.cb, sample.cr);
+                pixel.copy_from_slice(&[r, g, b, 0xff]);
+            }
+        });
+    }
+
+    /// Borrow the signed 64x64 YCbCr planes without changing the retained coefficients.
+    #[expect(clippy::similar_names, reason = "Cb and Cr name the chroma components")]
+    pub fn with_planes(&self, visit: &mut dyn FnMut(crate::color_conversion::YCbCrBuffer<'_>)) {
         // Copy coefficients to scratch buffers for in-place DWT
         let mut y_buf = self.coefficients[0];
         let mut cb_buf = self.coefficients[1];
@@ -1032,15 +1042,11 @@ impl TileState {
             crate::dwt::decode(&mut cr_buf, &mut dwt_temp);
         }
 
-        // YCbCr to RGBA conversion.
-        for i in 0..64 * 64 {
-            let [r, g, b] = ycbcr_to_rgb(y_buf[i], cb_buf[i], cr_buf[i]);
-            let off = i * 4;
-            pixels[off] = r;
-            pixels[off + 1] = g;
-            pixels[off + 2] = b;
-            pixels[off + 3] = 0xFF;
-        }
+        visit(crate::color_conversion::YCbCrBuffer {
+            y: &y_buf,
+            cb: &cb_buf,
+            cr: &cr_buf,
+        });
     }
 }
 
@@ -1329,11 +1335,45 @@ impl ProgressiveDecoder {
     pub fn decode_bitmap(
         &mut self,
         surface_id: u16,
-        _codec_context_id: u32,
+        codec_context_id: u32,
         surface_width: u16,
         surface_height: u16,
         bitmap_data: &[u8],
     ) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
+        let mut decoded_tiles = Vec::new();
+        self.visit_bitmap(
+            surface_id,
+            codec_context_id,
+            surface_width,
+            surface_height,
+            bitmap_data,
+            &mut |x_idx, y_idx, state, update_rectangles| {
+                let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
+                state.reconstruct_to_rgba(&mut pixels);
+                decoded_tiles.push(DecodedTile {
+                    x_idx,
+                    y_idx,
+                    pixels,
+                    update_rectangles,
+                });
+                Ok(())
+            },
+        )?;
+        Ok(decoded_tiles)
+    }
+
+    /// Visit each visible tile in REGION order after applying its refinements.
+    /// The visitor can defer color conversion or use a different pixel format.
+    /// Discard any partial output if a later tile fails to decode.
+    pub fn visit_bitmap(
+        &mut self,
+        surface_id: u16,
+        _codec_context_id: u32,
+        surface_width: u16,
+        surface_height: u16,
+        bitmap_data: &[u8],
+        visit: &mut dyn FnMut(u16, u16, &TileState, Vec<ExclusiveRectangle>) -> Result<(), ProgressiveDecodeError>,
+    ) -> Result<(), ProgressiveDecodeError> {
         use ironrdp_pdu::codecs::rfx::progressive::{ProgressiveBlock, decode_progressive_stream};
 
         let blocks = decode_progressive_stream(bitmap_data)?;
@@ -1401,7 +1441,6 @@ impl ProgressiveDecoder {
             frame_tiles.clear();
         }
 
-        let mut decoded_tiles = Vec::new();
         let mut region_clipping_work = 0;
 
         // Process REGION blocks only inside the first FRAME_BEGIN/FRAME_END
@@ -1424,9 +1463,8 @@ impl ProgressiveDecoder {
                 _ => continue,
             };
 
-            let mut region_tiles = BTreeMap::new();
             for tile_block in &region.tiles {
-                let tiles = decode_tile_block(
+                if let Some(key) = decode_tile_block(
                     surface_id,
                     surface,
                     references,
@@ -1434,11 +1472,8 @@ impl ProgressiveDecoder {
                     &region.quant_vals,
                     &region.quant_prog_vals,
                     use_reduce_extrapolate,
-                )?;
-                for tile in tiles {
-                    let key = (tile.x_idx, tile.y_idx);
+                )? {
                     frame_tiles.insert(key);
-                    region_tiles.insert(key, tile);
                 }
             }
 
@@ -1496,23 +1531,9 @@ impl ProgressiveDecoder {
                     continue;
                 }
 
-                let mut tile = if let Some(tile) = region_tiles.remove(&(x_idx, y_idx)) {
-                    tile
-                } else {
-                    let Some(tile_state) = surface.get(x_idx, y_idx) else {
-                        continue;
-                    };
-                    let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-                    tile_state.reconstruct_to_rgba(&mut pixels);
-                    DecodedTile {
-                        x_idx,
-                        y_idx,
-                        pixels,
-                        update_rectangles: Vec::new(),
-                    }
-                };
-                tile.update_rectangles = update_rectangles;
-                decoded_tiles.push(tile);
+                if let Some(state) = surface.get(x_idx, y_idx) {
+                    visit(x_idx, y_idx, state, update_rectangles)?;
+                }
             }
         }
 
@@ -1520,7 +1541,7 @@ impl ProgressiveDecoder {
             self.frame_tiles.clear();
         }
 
-        Ok(decoded_tiles)
+        Ok(())
     }
 
     /// Handle RDPGFX_DELETE_ENCODING_CONTEXT for a codec context.
@@ -1592,7 +1613,7 @@ fn decode_tile_block(
     quant_vals: &[ComponentCodecQuant],
     prog_quant_vals: &[ProgressiveCodecQuant],
     use_reduce_extrapolate: bool,
-) -> Result<Vec<DecodedTile>, ProgressiveDecodeError> {
+) -> Result<Option<(u16, u16)>, ProgressiveDecodeError> {
     use ironrdp_pdu::codecs::rfx::progressive::ProgressiveTile;
 
     match tile_block {
@@ -1645,15 +1666,7 @@ fn decode_tile_block(
             )?;
             references.insert(reference_key, tile_state.coefficients);
 
-            let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-            tile_state.reconstruct_to_rgba(&mut pixels);
-
-            Ok(vec![DecodedTile {
-                x_idx,
-                y_idx,
-                pixels,
-                update_rectangles: Vec::new(),
-            }])
+            Ok(Some((x_idx, y_idx)))
         }
 
         ProgressiveTile::First(tile) => {
@@ -1704,15 +1717,7 @@ fn decode_tile_block(
             )?;
             references.insert(reference_key, tile_state.coefficients);
 
-            let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-            tile_state.reconstruct_to_rgba(&mut pixels);
-
-            Ok(vec![DecodedTile {
-                x_idx,
-                y_idx,
-                pixels,
-                update_rectangles: Vec::new(),
-            }])
+            Ok(Some((x_idx, y_idx)))
         }
 
         ProgressiveTile::Upgrade(tile) => {
@@ -1725,7 +1730,7 @@ fn decode_tile_block(
 
             // If this tile hasn't had a first pass, skip the upgrade
             if tile_state.pass == 0 {
-                return Ok(Vec::new());
+                return Ok(None);
             }
 
             let pq = progressive_quant_for(tile.quality, prog_quant_vals)?;
@@ -1738,15 +1743,7 @@ fn decode_tile_block(
             )?;
             references.insert((surface_id, x_idx, y_idx), tile_state.coefficients);
 
-            let mut pixels = vec![0u8; usize::from(TILE_DIM) * usize::from(TILE_DIM) * TILE_BYTES_PER_PIXEL];
-            tile_state.reconstruct_to_rgba(&mut pixels);
-
-            Ok(vec![DecodedTile {
-                x_idx,
-                y_idx,
-                pixels,
-                update_rectangles: Vec::new(),
-            }])
+            Ok(Some((x_idx, y_idx)))
         }
     }
 }

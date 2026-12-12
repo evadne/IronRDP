@@ -14,10 +14,28 @@ const HEADER_SIZE: usize = 4 /* LumaPlaneByteCount */
     + 2 /* Reserved */;
 const RLE_END_DATA_SIZE: usize = 4;
 
-/// Decode an NSCodec compressed bitmap stream into top-down BGRA pixels.
-///
-/// The stream uses AYCoCg planes, optionally with 4:2:0 chroma subsampling.
-pub(super) fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
+/// Borrowed AYCoCg samples from an NSCodec subregion.
+/// Alpha, when present, is tightly packed at full resolution.
+pub struct NsCodecPlanes<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub luma_width: usize,
+    pub chroma_width: usize,
+    pub subsampled: bool,
+    pub color_loss_level: u8,
+    pub luma: &'a [u8],
+    pub co: &'a [u8],
+    pub cg: &'a [u8],
+    pub alpha: Option<&'a [u8]>,
+}
+
+/// Unpack an NSCodec stream before converting it to top-down BGRA.
+pub(super) fn decode_with(
+    data: &[u8],
+    width: u16,
+    height: u16,
+    convert: &mut dyn FnMut(NsCodecPlanes<'_>, &mut [u8]),
+) -> DecodeResult<Vec<u8>> {
     #![allow(clippy::similar_names, reason = "Co and Cg are protocol-defined plane names")]
 
     if data.len() < HEADER_SIZE {
@@ -105,23 +123,40 @@ pub(super) fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u
         Some(decode_plane(&data[cg_end..], pixel_count, "alphaPlaneByteCount")?)
     };
 
-    let mut pixels = Vec::with_capacity(pixel_count * 4);
-    for y in 0..h {
-        for x in 0..w {
-            let luma_index = y * luma_width + x;
-            let chroma_index = if chroma_subsampling == 0 {
-                y * chroma_width + x
-            } else {
-                (y / 2) * chroma_width + x / 2
-            };
-            let (red, green, blue) =
-                ycocg_to_rgb(color_loss_level, luma[luma_index], co[chroma_index], cg[chroma_index]);
-
-            pixels.extend_from_slice(&[blue, green, red, alpha.as_ref().map_or(0xFF, |plane| plane[y * w + x])]);
-        }
-    }
-
+    let mut pixels = vec![0; pixel_count * 4];
+    convert(
+        NsCodecPlanes {
+            width: w,
+            height: h,
+            luma_width,
+            chroma_width,
+            subsampled: chroma_subsampling != 0,
+            color_loss_level,
+            luma: &luma,
+            co: &co,
+            cg: &cg,
+            alpha: alpha.as_deref(),
+        },
+        &mut pixels,
+    );
     Ok(pixels)
+}
+
+pub(super) fn write_bgra(planes: NsCodecPlanes<'_>, output: &mut [u8]) {
+    let shift = usize::from(planes.subsampled);
+    for (index, pixel) in output.chunks_exact_mut(4).enumerate() {
+        let x = index % planes.width;
+        let y = index / planes.width;
+        let luma = y * planes.luma_width + x;
+        let chroma = (y >> shift) * planes.chroma_width + (x >> shift);
+        let (red, green, blue) = ycocg_to_rgb(
+            planes.color_loss_level,
+            planes.luma[luma],
+            planes.co[chroma],
+            planes.cg[chroma],
+        );
+        pixel.copy_from_slice(&[blue, green, red, planes.alpha.map_or(0xff, |plane| plane[index])]);
+    }
 }
 
 fn decode_plane(data: &[u8], expected_len: usize, field: &'static str) -> DecodeResult<Vec<u8>> {
@@ -208,6 +243,10 @@ fn clamp_u8(value: i16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(data: &[u8], width: u16, height: u16) -> DecodeResult<Vec<u8>> {
+        decode_with(data, width, height, &mut write_bgra)
+    }
 
     fn stream(luma: &[u8], co: &[u8], cg: &[u8], alpha: &[u8], color_loss_level: u8, subsampled: bool) -> Vec<u8> {
         let mut data = Vec::with_capacity(HEADER_SIZE + luma.len() + co.len() + cg.len() + alpha.len());
