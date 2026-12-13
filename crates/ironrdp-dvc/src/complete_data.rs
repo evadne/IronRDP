@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::cmp;
 
@@ -31,20 +32,22 @@ impl CompleteData {
         }
     }
 
-    pub(crate) fn process_data(&mut self, pdu: DrdynvcDataPdu) -> DecodeResult<Option<Vec<u8>>> {
+    pub(crate) fn process_data(&mut self, pdu: DrdynvcDataPdu) -> DecodeResult<Option<Cow<'static, [u8]>>> {
         match pdu {
             DrdynvcDataPdu::DataFirst(data_first) => {
                 let total_size = data_first.length();
                 self.process_data_first(total_size, data_first.into_data())
+                    .map(|data| data.map(Cow::Owned))
             }
-            DrdynvcDataPdu::Data(data) => self.process_data_block(data.into_data()),
+            DrdynvcDataPdu::Data(data) => self.process_data_block(Cow::Owned(data.into_data())),
             DrdynvcDataPdu::DataFirstCompressed(data_first) => {
                 let data = self.decompress(data_first.data())?;
                 self.process_data_first(data_first.length(), data)
+                    .map(|data| data.map(Cow::Owned))
             }
             DrdynvcDataPdu::DataCompressed(data) => {
                 let data = self.decompress(data.data())?;
-                self.process_data_block(data)
+                self.process_data_block(Cow::Owned(data))
             }
         }
     }
@@ -101,7 +104,7 @@ impl CompleteData {
         Ok(None)
     }
 
-    fn process_data_block(&mut self, mut data: Vec<u8>) -> DecodeResult<Option<Vec<u8>>> {
+    pub(crate) fn process_data_block<'a>(&mut self, data: Cow<'a, [u8]>) -> DecodeResult<Option<Cow<'a, [u8]>>> {
         let Some(total_size) = self.total_size else {
             // message is not fragmented
             if self
@@ -122,14 +125,14 @@ impl CompleteData {
                 match actual_data_length.cmp(&total_size) {
                     cmp::Ordering::Less => {
                         // this is one of the fragmented messages, just append it
-                        self.data.append(&mut data);
+                        self.data.extend_from_slice(&data);
                         Ok(None)
                     }
                     cmp::Ordering::Equal => {
                         // this is the last fragmented message, need to return the whole reassembled message
-                        self.data.append(&mut data);
+                        self.data.extend_from_slice(&data);
                         self.total_size = None;
-                        Ok(Some(core::mem::take(&mut self.data)))
+                        Ok(Some(Cow::Owned(core::mem::take(&mut self.data))))
                     }
                     cmp::Ordering::Greater => {
                         error!("Actual DVC message size is greater than expected total DVC message size");

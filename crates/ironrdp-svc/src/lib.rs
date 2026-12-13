@@ -194,7 +194,7 @@ impl StaticVirtualChannel {
         self.channel_processor.as_any_mut().downcast_mut()
     }
 
-    fn dechunkify(&mut self, payload: &[u8]) -> DecodeResult<Option<Vec<u8>>> {
+    fn dechunkify<'a>(&mut self, payload: &'a [u8]) -> DecodeResult<Option<Cow<'a, [u8]>>> {
         self.chunk_processor.dechunkify(payload)
     }
 }
@@ -384,7 +384,7 @@ impl ChunkProcessor {
     /// If the payload is not chunked, returns the payload as-is.
     /// For chunked payloads, returns `Ok(None)` until the last chunk is received, at which point
     /// it returns `Ok(Some(payload))`.
-    fn dechunkify(&mut self, payload: &[u8]) -> DecodeResult<Option<Vec<u8>>> {
+    fn dechunkify<'a>(&mut self, payload: &'a [u8]) -> DecodeResult<Option<Cow<'a, [u8]>>> {
         let mut cursor = ReadCursor::new(payload);
         let header: ironrdp_pdu::rdp::vc::ChannelPduHeader = decode_cursor(&mut cursor)?;
         let chunk = cursor.remaining();
@@ -405,7 +405,9 @@ impl ChunkProcessor {
             ));
         }
 
-        if !first && !last && self.expected_length.is_none() {
+        // Complete messages can have both boundary flags or neither.
+        // Keep a pending sequence on the fragment path for ordering checks.
+        if first == last && self.expected_length.is_none() {
             if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && chunk.len() != expected_length {
                 return Err(ironrdp_core::invalid_field_err!(
                     "length",
@@ -414,7 +416,7 @@ impl ChunkProcessor {
                 ));
             }
 
-            return Ok(Some(chunk.to_vec()));
+            return Ok(Some(Cow::Borrowed(chunk)));
         }
 
         if first {
@@ -486,7 +488,7 @@ impl ChunkProcessor {
         }
 
         self.expected_length = None;
-        Ok(Some(core::mem::take(&mut self.chunked_pdu)))
+        Ok(Some(Cow::Owned(core::mem::take(&mut self.chunked_pdu))))
     }
 
     fn clear_sequence(&mut self) {

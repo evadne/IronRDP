@@ -13,6 +13,7 @@ use ironrdp_svc::SvcProcessor as _;
 struct RecordedDvc {
     started_with: Option<u32>,
     received: Vec<Vec<u8>>,
+    last_address: usize,
 }
 
 impl_as_any!(RecordedDvc);
@@ -28,6 +29,7 @@ impl DvcProcessor for RecordedDvc {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        self.last_address = payload.as_ptr().addr();
         self.received.push(payload.to_vec());
         Ok(Vec::new())
     }
@@ -709,4 +711,41 @@ fn tunneled_data_for_a_channel_closed_before_soft_sync_is_dropped() {
         .process_tunnel(SoftSyncTunnelType::RELIABLE_UDP, &data)
         .expect("late tunneled data is dropped");
     assert!(batch.messages().is_empty());
+}
+
+#[test]
+fn complete_channel_data_reaches_the_listener_in_the_original_input() {
+    use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+    use ironrdp_svc::StaticVirtualChannel;
+
+    let mut client = DrdynvcClient::new();
+    client
+        .attach_established_dynamic_channel(7, RecordedDvc::default())
+        .unwrap();
+    let mut channel = StaticVirtualChannel::new(client);
+    let data = b"stream payload";
+    let message = encode_vec(&DrdynvcServerPdu::Data(DrdynvcDataPdu::Data(DataPdu::new(
+        7,
+        data.to_vec(),
+    ))))
+    .unwrap();
+    let mut packet = encode_vec(&ChannelPduHeader {
+        length: u32::try_from(message.len()).unwrap(),
+        flags: ChannelControlFlags::FLAG_FIRST | ChannelControlFlags::FLAG_LAST,
+    })
+    .unwrap();
+    packet.extend_from_slice(&message);
+    channel.process(&packet).unwrap();
+
+    // oracle: the original input ends with the unfragmented channel payload.
+    let listener = channel
+        .channel_processor_downcast_ref::<DrdynvcClient>()
+        .unwrap()
+        .get_dvc_by_channel_id::<RecordedDvc>(7)
+        .unwrap();
+    assert_eq!(listener.processor().received[0], data);
+    assert_eq!(
+        listener.processor().last_address,
+        packet[packet.len() - data.len()..].as_ptr().addr()
+    );
 }

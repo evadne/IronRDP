@@ -183,7 +183,28 @@ impl Encode for DrdynvcServerPdu {
 
 impl Decode<'_> for DrdynvcServerPdu {
     fn decode(src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        Self::decode_body(Header::decode(src)?, src)
+    }
+}
+
+pub(crate) enum Incoming<'a> {
+    Data(DynamicChannelId, &'a [u8]),
+    Owned(DrdynvcServerPdu),
+}
+
+impl<'a> Decode<'a> for Incoming<'a> {
+    fn decode(src: &mut ReadCursor<'a>) -> DecodeResult<Self> {
         let header = Header::decode(src)?;
+        if header.cmd == Cmd::Data {
+            let id = DataPdu::decode_id(&header, src)?;
+            return Ok(Self::Data(id, src.read_slice(src.len())));
+        }
+        DrdynvcServerPdu::decode_body(header, src).map(Self::Owned)
+    }
+}
+
+impl DrdynvcServerPdu {
+    fn decode_body(header: Header, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         match header.cmd {
             Cmd::Create => Ok(Self::Create(CreateRequestPdu::decode(header, src)?)),
             Cmd::DataFirst | Cmd::Data | Cmd::DataFirstCompressed | Cmd::DataCompressed => {
@@ -933,9 +954,13 @@ impl DataPdu {
         &mut self.data
     }
 
-    fn decode(header: Header, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+    fn decode_id(header: &Header, src: &mut ReadCursor<'_>) -> DecodeResult<DynamicChannelId> {
         ensure_size!(in: src, size: header.cb_id.size_of_val());
-        let channel_id = header.cb_id.decode_val(src)?;
+        header.cb_id.decode_val(src)
+    }
+
+    fn decode(header: Header, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        let channel_id = Self::decode_id(&header, src)?;
         let data = src.read_remaining().to_vec();
         Ok(Self {
             header,

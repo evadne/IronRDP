@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::collections::{BTreeSet, VecDeque};
@@ -16,7 +17,7 @@ use crate::alloc::borrow::ToOwned as _;
 use crate::complete_data::CompleteData;
 use crate::pdu::{
     CapabilitiesResponsePdu, CapsVersion, ClosePdu, CreateResponsePdu, CreationStatus, DrdynvcClientPdu,
-    DrdynvcDataPdu, DrdynvcServerPdu, SoftSyncResponsePdu, SoftSyncTunnelType,
+    DrdynvcDataPdu, DrdynvcServerPdu, Incoming, SoftSyncResponsePdu, SoftSyncTunnelType,
 };
 use crate::{
     DvcMessage, DvcMessageBatch, DvcProcessor, DynamicChannelId, DynamicChannelMut, DynamicChannelName,
@@ -107,6 +108,20 @@ impl Drop for DynamicVirtualChannel {
     }
 }
 
+enum ChannelData<'a> {
+    Borrowed(DynamicChannelId, &'a [u8]),
+    Owned(DrdynvcDataPdu),
+}
+
+impl ChannelData<'_> {
+    fn channel_id(&self) -> DynamicChannelId {
+        match self {
+            Self::Borrowed(id, _) => *id,
+            Self::Owned(pdu) => pdu.channel_id(),
+        }
+    }
+}
+
 impl DynamicVirtualChannel {
     fn from_boxed(processor: Box<dyn DvcClientProcessor + Send>) -> Self {
         let max_message_size = processor.max_message_size();
@@ -127,9 +142,13 @@ impl DynamicVirtualChannel {
         Ok(messages)
     }
 
-    fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
+    fn process(&mut self, pdu: ChannelData<'_>) -> PduResult<Vec<DvcMessage>> {
         let channel_id = pdu.channel_id();
-        let complete_data = self.complete_data.process_data(pdu).map_err(|e| decode_err!(e))?;
+        let complete_data = match pdu {
+            ChannelData::Borrowed(_, data) => self.complete_data.process_data_block(Cow::Borrowed(data)),
+            ChannelData::Owned(data) => self.complete_data.process_data(data),
+        }
+        .map_err(|e| decode_err!(e))?;
         if let Some(complete_data) = complete_data {
             self.channel_processor.process(channel_id, &complete_data)
         } else {
@@ -501,7 +520,7 @@ impl DrdynvcClient {
                         "received tunneled data on a tunnel not selected for the dynamic channel"
                     ));
                 }
-                let messages = self.process_data(data)?;
+                let messages = self.process_data(ChannelData::Owned(data))?;
                 Ok(DvcMessageBatch::new(channel_id, messages))
             }
             DrdynvcServerPdu::Create(create_request) => {
@@ -590,7 +609,7 @@ impl DrdynvcClient {
         alloc::vec![close_response]
     }
 
-    fn process_data(&mut self, data: DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
+    fn process_data(&mut self, data: ChannelData<'_>) -> PduResult<Vec<SvcMessage>> {
         let channel_id = data.channel_id();
         let messages = self
             .dynamic_channels
@@ -599,6 +618,18 @@ impl DrdynvcClient {
             .process(data)?;
 
         encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))
+    }
+
+    fn process_tcp_data(&mut self, data: ChannelData<'_>) -> PduResult<Vec<SvcMessage>> {
+        let channel_id = data.channel_id();
+        if self.client_closed.contains(&(channel_id, None)) {
+            trace!(channel_id, "Dropping DVC data for a channel the client closed");
+            return Ok(Vec::new());
+        }
+        if self.tunnel_channels.contains_key(&channel_id) {
+            return Err(pdu_other_err!("received TCP data for a channel selected by Soft-Sync"));
+        }
+        self.process_data(data)
     }
 
     fn process_soft_sync_request(&mut self, request: crate::pdu::SoftSyncRequestPdu) -> PduResult<SvcMessage> {
@@ -679,7 +710,10 @@ impl SvcProcessor for DrdynvcClient {
                 "DRDYNVC carrier message exceeds configured maximum size"
             ));
         }
-        let pdu = decode_dvc_message(payload).map_err(|e| decode_err!(e))?;
+        let pdu = match Incoming::decode(&mut ReadCursor::new(payload)).map_err(|e| decode_err!(e))? {
+            Incoming::Data(id, bytes) => return self.process_tcp_data(ChannelData::Borrowed(id, bytes)),
+            Incoming::Owned(pdu) => pdu,
+        };
         let mut responses = Vec::new();
 
         match pdu {
@@ -706,17 +740,7 @@ impl SvcProcessor for DrdynvcClient {
                 responses.extend(self.process_close(close.channel_id()));
             }
             DrdynvcServerPdu::Data(data) => {
-                if self.client_closed.contains(&(data.channel_id(), None)) {
-                    trace!(
-                        channel_id = data.channel_id(),
-                        "Dropping DVC data for a channel the client closed"
-                    );
-                    return Ok(responses);
-                }
-                if self.tunnel_channels.contains_key(&data.channel_id()) {
-                    return Err(pdu_other_err!("received TCP data for a channel selected by Soft-Sync"));
-                }
-                responses.extend(self.process_data(data)?);
+                return self.process_tcp_data(ChannelData::Owned(data));
             }
             DrdynvcServerPdu::SoftSyncRequest(request) => {
                 debug!("Got DVC Soft-Sync Request PDU: {request:?}");
