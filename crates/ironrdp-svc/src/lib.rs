@@ -405,9 +405,7 @@ impl ChunkProcessor {
             ));
         }
 
-        // Complete messages can have both boundary flags or neither.
-        // Keep a pending sequence on the fragment path for ordering checks.
-        if first == last && self.expected_length.is_none() {
+        if !first && !last && self.expected_length.is_none() {
             if !header.flags.contains(ChannelControlFlags::PACKET_COMPRESSED) && chunk.len() != expected_length {
                 return Err(ironrdp_core::invalid_field_err!(
                     "length",
@@ -429,6 +427,11 @@ impl ChunkProcessor {
                 ));
             }
 
+            // Only bypass reassembly for a complete, length-matched message.
+            // Preserve the fragment errors for short or overlong terminal chunks.
+            if last && chunk.len() == expected_length {
+                return Ok(Some(Cow::Borrowed(chunk)));
+            }
             self.expected_length = Some(expected_length);
         } else if self.expected_length != Some(expected_length) {
             self.clear_sequence();
