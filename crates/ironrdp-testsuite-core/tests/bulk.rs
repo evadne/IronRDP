@@ -59,3 +59,22 @@ fn rdp8_decodes_ironrdp_compressor_output() {
         assert_eq!(&output, message, "message #{i}");
     }
 }
+
+#[test]
+fn zgfx_borrows_single_raw_segments_and_retains_their_history() {
+    // oracle: hand-derived. Two successive raw segments contribute "abcdef" exactly once.
+    let mut decoder = ironrdp_graphics::zgfx::Decompressor::new();
+    let mut prefix = Vec::new();
+    decoder
+        .decompress(&ironrdp_graphics::zgfx::wrap_uncompressed(b"XYZ"), &mut prefix)
+        .unwrap();
+    for text in [b"abc", b"def"] {
+        let input = ironrdp_graphics::zgfx::wrap_uncompressed(text);
+        let output = decoder.decompress_borrowed(&input).unwrap();
+        assert!(std::ptr::eq(output.as_ref(), &input[2..]));
+    }
+
+    // A match (10001) with distance nine (01001), length nine (110 001) and no unused bits.
+    let matched = [0xe0, 0x24, 0b1000_1010, 0b0111_0001, 0];
+    assert_eq!(decoder.decompress_borrowed(&matched).unwrap().as_ref(), b"XYZabcdef");
+}

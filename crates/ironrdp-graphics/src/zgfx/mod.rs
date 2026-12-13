@@ -6,6 +6,7 @@ mod compressor;
 mod control_messages;
 mod wrapper;
 
+use std::borrow::Cow;
 use std::io::{self, Write as _};
 use std::sync::LazyLock;
 
@@ -77,9 +78,27 @@ impl Decompressor {
         }
     }
 
-    pub fn decompress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
+    /// Borrow a single uncompressed payload while advancing the same history as [`Self::decompress`].
+    /// Compressed and multipart messages require a contiguous output buffer.
+    pub fn decompress_borrowed<'a>(&mut self, input: &'a [u8]) -> Result<Cow<'a, [u8]>, ZgfxError> {
         let segmented_data = SegmentedDataPdu::from_buffer(input)?;
+        if let SegmentedDataPdu::Single(segment) = &segmented_data
+            && !segment.compression_flags.contains(CompressionFlags::COMPRESSED)
+        {
+            self.history.write_all(segment.data)?;
+            return Ok(Cow::Borrowed(segment.data));
+        }
 
+        let mut output = Vec::new();
+        self.expand(segmented_data, &mut output)?;
+        Ok(Cow::Owned(output))
+    }
+
+    pub fn decompress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
+        self.expand(SegmentedDataPdu::from_buffer(input)?, output)
+    }
+
+    fn expand(&mut self, segmented_data: SegmentedDataPdu<'_>, output: &mut Vec<u8>) -> Result<usize, ZgfxError> {
         match segmented_data {
             SegmentedDataPdu::Single(segment) => self.handle_segment(&segment, output),
             SegmentedDataPdu::Multipart {
